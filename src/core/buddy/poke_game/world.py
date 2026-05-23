@@ -3,6 +3,13 @@
 Each location defines connections, event weights, ticket bonuses,
 and optionally fixed NPCs and monsters.
 No LLM involved here; this is the fixed game framework.
+
+本模块定义了游戏的整个世界框架，包括：
+- 世界观背景设定（源树与大断裂的传说）
+- 6 大区域、22+ 个可探索地点及其连接关系
+- 13 个固定 NPC 及其行为配置（赠礼、秘闻、概率）
+- 各区域的怪物池（按难度分层）
+- 伙伴对话的预设回复
 """
 from __future__ import annotations
 
@@ -53,6 +60,7 @@ WORLD_SECRETS: list[str] = [
 ]
 
 # Buddy talk responses (without LLM, simple fixed responses)
+# 伙伴对话固定回复模板（不依赖 LLM）
 BUDDY_TALK_RESPONSES: list[str] = [
     "{name}歪着头看着你，似乎在认真思考你说的话。",
     "{name}蹭了蹭你的手，发出了满足的声音。",
@@ -70,6 +78,7 @@ BUDDY_TALK_RESPONSES: list[str] = [
 # NPCs — fixed per location
 # ===========================================================================
 
+# 全局 NPC 注册表
 NPCS: dict[str, NPC] = {}
 
 def _npc(name: str, species: str, personality: str, disposition: str,
@@ -77,7 +86,30 @@ def _npc(name: str, species: str, personality: str, disposition: str,
          secrets: list[int] | None = None,
          gift_chance: float = 0.30, ignore_chance: float = 0.30,
          secret_chance: float = 0.40) -> NPC:
-    # secrets are indices into WORLD_SECRETS
+    """
+    注册一个 NPC 到全局注册表中。
+
+    Args:
+        name: NPC 名称
+        species: NPC 种族
+        personality: 性格描述
+        disposition: 态度（friendly/neutral/hostile）
+        greeting: 见面问候语
+        gifts: 可赠送物品配置列表
+        secrets: 可透露秘闻的索引列表（对应 WORLD_SECRETS）
+        gift_chance: 赠送物品概率
+        ignore_chance: 忽视玩家概率
+        secret_chance: 透露秘闻概率
+
+    Returns:
+        创建并注册的 NPC 实例
+
+    Example:
+        >>> npc = _npc("老树精", "树精", "慈祥", "friendly", "你好...")
+        >>> npc.name
+        '老树精'
+    """
+    # secrets are indices into WORLD_SECRETS（秘闻参数为 WORLD_SECRETS 的索引）
     secret_texts = [WORLD_SECRETS[i] for i in (secrets or []) if i < len(WORLD_SECRETS)]
     npc = NPC(
         name=name, species=species, personality=personality,
@@ -175,6 +207,7 @@ _npc("命运织工·诺恩", "未知", "命运之池旁的神秘存在", "neutra
 # NPC bindings to locations
 # ===========================================================================
 
+# 地点 -> NPC 名称列表的映射
 LOCATION_NPCS: dict[str, list[str]] = {
     "古树之心":   ["老树精·莫斯"],
     "蘑菇洼地":   ["蘑菇商人·菌菇"],
@@ -193,7 +226,20 @@ LOCATION_NPCS: dict[str, list[str]] = {
 
 
 def get_location_npcs(location_name: str) -> list[NPC]:
-    """Get the fixed NPCs at a location."""
+    """
+    获取指定地点的所有固定 NPC。
+
+    Args:
+        location_name: 地点名称
+
+    Returns:
+        该地点的 NPC 实例列表；若无则返回空列表
+
+    Example:
+        >>> npcs = get_location_npcs("古树之心")
+        >>> [n.name for n in npcs]
+        ['老树精·莫斯']
+    """
     names = LOCATION_NPCS.get(location_name, [])
     return [NPCS[n] for n in names if n in NPCS]
 
@@ -202,12 +248,32 @@ def get_location_npcs(location_name: str) -> list[NPC]:
 # LOCATIONS
 # ===========================================================================
 
+# 全局地点注册表
 LOCATIONS: dict[str, Location] = {}
 
 
 def _loc(name: str, region: str, desc: str, connections: list[str],
          event_weights: dict[str, float] | None = None,
          ticket_bonus: int = 0) -> Location:
+    """
+    注册一个地点到全局地点注册表中。
+
+    Args:
+        name: 地点名称
+        region: 所属区域名
+        desc: 地点描述文本
+        connections: 可直接前往的相连地点列表
+        event_weights: 各类事件发生权重（item/skill/stat/tickets/nothing）
+        ticket_bonus: 该地点额外奖励的抽奖券数
+
+    Returns:
+        创建并注册的 Location 实例
+
+    Example:
+        >>> loc = _loc("林间小径", "幽暗森林", "阳光透过...", ["古树之心"])
+        >>> loc.name
+        '林间小径'
+    """
     loc = Location(
         name=name, region=region, description=desc,
         connections=connections,
@@ -367,20 +433,50 @@ _loc("王座大厅", "星光圣殿",
 # Helpers
 # ---------------------------------------------------------------------------
 
+# 游戏起始地点
 START_LOCATION = "林间小径"
 
+# 按区域分组的地点名称字典
 REGIONS: dict[str, list[str]] = {}
 for _name, _loc_obj in LOCATIONS.items():
     REGIONS.setdefault(_loc_obj.region, []).append(_name)
 
+# 区域显示顺序
 REGION_ORDER = ["幽暗森林", "水晶洞穴", "风暴山脉", "深海遗迹", "机械废墟", "星光圣殿"]
 
 
 def get_location(name: str) -> Location | None:
+    """
+    根据名称获取地点实例。
+
+    Args:
+        name: 地点名称
+
+    Returns:
+        对应的 Location 实例；不存在则返回 None
+
+    Example:
+        >>> loc = get_location("林间小径")
+        >>> loc.region
+        '幽暗森林'
+    """
     return LOCATIONS.get(name)
 
 
 def get_connections(name: str) -> list[str]:
+    """
+    获取指定地点可直达的相连地点列表。
+
+    Args:
+        name: 地点名称
+
+    Returns:
+        相连地点名称列表；地点不存在则返回空列表
+
+    Example:
+        >>> get_connections("林间小径")
+        ['古树之心', '蘑菇洼地']
+    """
     loc = LOCATIONS.get(name)
     return loc.connections if loc else []
 
@@ -389,6 +485,7 @@ def get_connections(name: str) -> list[str]:
 # Monster pools by region
 # ---------------------------------------------------------------------------
 
+# 各区域的怪物池（按区域难度递增）
 MONSTERS_BY_REGION: dict[str, list[Monster]] = {
     "幽暗森林": [
         Monster("林间蘑菇怪", "植物", hp=20, atk=5, defense=3, spd=4, element="earth", level=1,
@@ -454,15 +551,33 @@ MONSTERS_BY_REGION: dict[str, list[Monster]] = {
 
 
 def get_random_monster(region: str) -> Monster | None:
-    """Get a random monster for the given region."""
+    """
+    从指定区域的怪物池中随机生成一个怪物实例。
+
+    生成的怪物属性会在模板基础上有 +-10% 的随机波动，增加每次遭遇的差异性。
+
+    Args:
+        region: 区域名称
+
+    Returns:
+        随机生成的 Monster 实例；区域不存在时返回 None
+
+    Example:
+        >>> monster = get_random_monster("幽暗森林")
+        >>> monster.name
+        '暗影狼'
+    """
     import random
     pool = MONSTERS_BY_REGION.get(region)
     if not pool:
         return None
     template = random.choice(pool)
+
     def _vary(val: int) -> int:
+        """对数值施加 +-10% 的随机波动。"""
         delta = max(1, val // 10)
         return val + random.randint(-delta, delta)
+
     return Monster(
         name=template.name, species=template.species,
         hp=_vary(template.hp), atk=_vary(template.atk),

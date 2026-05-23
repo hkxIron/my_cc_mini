@@ -1,4 +1,8 @@
-"""Slash command system — parsing and dispatch.
+"""斜杠命令系统 — 解析与分发。
+
+本模块实现了类似 claude-code 的 ``src/commands.ts`` 的斜杠命令系统，
+负责将用户输入的 /command 文本解析为命令名和参数，并分发给对应的处理函数执行。
+支持内置命令（help、compact、resume、history 等）和技能调用（/skill-name）。
 
 Modelled after claude-code's ``src/commands.ts``.
 """
@@ -30,6 +34,28 @@ if TYPE_CHECKING:
 
 @dataclass
 class CommandContext:
+    """命令执行上下文，封装所有命令处理函数所需的依赖。
+
+    该数据类将引擎、会话存储、配置等对象打包传递给每个命令处理函数，
+    避免全局状态依赖。
+
+    Args:
+        engine: AI 引擎实例，管理对话消息和模型调用
+        session_store: 会话持久化存储
+        compact_service: 对话压缩服务
+        console: Rich 控制台输出对象
+        app_config: 应用配置
+        memory_dir: 记忆系统目录路径
+        permissions: 权限检查器
+        run_dream: 记忆整理（dream）回调函数
+        cost_tracker: 成本跟踪器
+        new_session_store: 创建新会话存储的工厂函数
+        reconfigure_mode: 重新配置模式的回调函数
+
+    Example:
+        >>> ctx = CommandContext(engine=engine, session_store=store,
+        ...     compact_service=compact, console=Console(), app_config=cfg)
+    """
     engine: Engine
     session_store: SessionStore | None
     compact_service: CompactService
@@ -48,12 +74,27 @@ class CommandContext:
 # ---------------------------------------------------------------------------
 
 def parse_command(text: str) -> tuple[str, str] | None:
-    """If *text* starts with ``/``, return ``(command_name, args)``."""
+    """解析用户输入文本，提取斜杠命令名称和参数。
+
+    如果文本以 ``/`` 开头，则解析为命令；否则返回 None。
+
+    Args:
+        text: 用户输入的原始文本
+
+    Returns:
+        如果是命令则返回 (命令名, 参数字符串) 的元组，否则返回 None
+
+    Example:
+        >>> parse_command("/compact 保留最近10条")
+        ("compact", "保留最近10条")
+        >>> parse_command("hello")
+        None
+    """
     text = text.strip()
     if not text.startswith("/"):
         return None
     parts = text.split(None, 1)
-    name = parts[0][1:].lower()  # strip leading /
+    name = parts[0][1:].lower()  # 去掉开头的 /，并转小写
     args = parts[1] if len(parts) > 1 else ""
     return name, args
 
@@ -63,6 +104,19 @@ def parse_command(text: str) -> tuple[str, str] | None:
 # ---------------------------------------------------------------------------
 
 def _cmd_help(ctx: CommandContext, args: str) -> None:
+    """显示所有可用命令的帮助表格。
+
+    Args:
+        ctx: 命令上下文
+        args: 命令参数（本命令忽略参数）
+
+    Returns:
+        None（直接输出到控制台）
+
+    Example:
+        >>> _cmd_help(ctx, "")
+        # 打印命令列表表格
+    """
     table = Table(title="Available Commands", show_header=True, header_style="bold cyan")
     table.add_column("Command", style="green")
     table.add_column("Description")
@@ -72,6 +126,21 @@ def _cmd_help(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_compact(ctx: CommandContext, args: str) -> None:
+    """压缩对话上下文，减少 token 使用量。
+
+    将当前对话消息列表通过 CompactService 进行摘要压缩，
+    减少上下文长度以节省 token 消耗。
+
+    Args:
+        ctx: 命令上下文
+        args: 可选的压缩指令（传递给压缩服务作为自定义指令）
+
+    Returns:
+        None（直接输出压缩结果到控制台）
+
+    Example:
+        >>> _cmd_compact(ctx, "保留关键代码讨论")
+    """
     from .compact import estimate_tokens
 
     messages = ctx.engine.get_messages()
@@ -87,7 +156,7 @@ def _cmd_compact(ctx: CommandContext, args: str) -> None:
     )
     ctx.engine.set_messages(new_msgs)
 
-    # Persist compacted state to a fresh session store if available
+    # 如果有会话存储，将压缩后的状态持久化
     if ctx.session_store is not None:
         _persist_compacted(ctx, new_msgs)
 
@@ -99,7 +168,21 @@ def _cmd_compact(ctx: CommandContext, args: str) -> None:
 
 
 def _persist_compacted(ctx: CommandContext, new_msgs: list[dict]) -> None:
-    """Re-write the current session with compacted messages."""
+    """将压缩后的消息重新写入当前会话存储。
+
+    用压缩后的消息列表覆盖原有的 JSONL 文件，确保会话文件
+    与内存中的消息保持一致。
+
+    Args:
+        ctx: 命令上下文
+        new_msgs: 压缩后的消息列表
+
+    Returns:
+        None
+
+    Example:
+        >>> _persist_compacted(ctx, compacted_messages)
+    """
     if ctx.session_store is None:
         return
     # Create a new session store pointing to the same session id,
@@ -107,6 +190,7 @@ def _persist_compacted(ctx: CommandContext, new_msgs: list[dict]) -> None:
     import json
     from .session import _serialize_message, _now_iso
     path = ctx.session_store._jsonl_path
+    # 覆盖写入压缩后的消息到 JSONL 文件
     with open(path, "w", encoding="utf-8") as fh:
         for msg in new_msgs:
             safe = _serialize_message(msg)
@@ -117,6 +201,21 @@ def _persist_compacted(ctx: CommandContext, new_msgs: list[dict]) -> None:
 
 
 def _cmd_history(ctx: CommandContext, args: str) -> None:
+    """列出当前目录下的所有保存会话历史。
+
+    显示会话 ID、标题、消息数量和最后更新时间。
+
+    Args:
+        ctx: 命令上下文
+        args: 命令参数（本命令忽略参数）
+
+    Returns:
+        None（直接输出到控制台）
+
+    Example:
+        >>> _cmd_history(ctx, "")
+        # 打印会话历史表格
+    """
     from .session import SessionStore
 
     cwd = str(os.getcwd())
@@ -144,6 +243,22 @@ def _cmd_history(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_resume(ctx: CommandContext, args: str) -> None:
+    """恢复一个历史会话，加载其消息到当前引擎。
+
+    支持通过序号或会话 ID 前缀来选择要恢复的会话。
+    恢复时会自动匹配会话的模式（协调者/普通模式）。
+
+    Args:
+        ctx: 命令上下文
+        args: 会话序号或会话 ID 前缀（空则显示列表和用法提示）
+
+    Returns:
+        None（直接输出到控制台）
+
+    Example:
+        >>> _cmd_resume(ctx, "1")      # 恢复第一个会话
+        >>> _cmd_resume(ctx, "abc123") # 按 ID 前缀恢复
+    """
     from .session import SessionStore
 
     cwd = str(os.getcwd())
@@ -154,12 +269,12 @@ def _cmd_resume(ctx: CommandContext, args: str) -> None:
         return
 
     if not args:
-        # Show list and ask user to pick
+        # 没有参数时，显示历史列表并提示用法
         _cmd_history(ctx, "")
         ctx.console.print("\n[dim]Usage: /resume <number> or /resume <session-id>[/dim]")
         return
 
-    # Try as numeric index
+    # 尝试将参数解析为数字索引
     target_meta = None
     try:
         idx = int(args.strip()) - 1
@@ -168,7 +283,7 @@ def _cmd_resume(ctx: CommandContext, args: str) -> None:
     except ValueError:
         pass
 
-    # Try as session-id prefix
+    # 尝试将参数作为 session-id 前缀匹配
     if target_meta is None:
         needle = args.strip().lower()
         for meta in sessions:
@@ -180,17 +295,18 @@ def _cmd_resume(ctx: CommandContext, args: str) -> None:
         ctx.console.print(f"[red]Session not found: {args}[/red]")
         return
 
-    # Skip if resuming the current session
+    # 如果恢复的是当前会话，跳过
     if ctx.session_store and target_meta.session_id == ctx.session_store.session_id:
         ctx.console.print("[dim]Already in this session.[/dim]")
         return
 
-    # Load messages
+    # 加载目标会话的消息
     meta, messages = SessionStore.load_session(target_meta.session_id, cwd)
     if not messages:
         ctx.console.print("[red]Session has no messages.[/red]")
         return
 
+    # 匹配会话模式（协调者 vs 普通模式）
     warning = None
     session_mode = meta.mode if meta is not None else None
     if callable(ctx.reconfigure_mode):
@@ -198,7 +314,7 @@ def _cmd_resume(ctx: CommandContext, args: str) -> None:
     else:
         warning = match_session_mode(session_mode)
 
-    # Create new session store pointing to the resumed session
+    # 创建新的会话存储实例指向恢复的会话
     new_store = ctx.new_session_store  # type: ignore[call-arg]
     resumed_store = type(ctx.session_store)(  # type: ignore[arg-type]
         cwd=cwd,
@@ -221,6 +337,20 @@ def _cmd_resume(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_clear(ctx: CommandContext, args: str) -> None:
+    """清空当前对话并开启新会话。
+
+    清除引擎中的所有消息，创建新的会话存储实例。
+
+    Args:
+        ctx: 命令上下文
+        args: 命令参数（本命令忽略参数）
+
+    Returns:
+        None
+
+    Example:
+        >>> _cmd_clear(ctx, "")
+    """
     ctx.engine.set_messages([])
     if callable(ctx.new_session_store):
         new_store = ctx.new_session_store()
@@ -230,6 +360,18 @@ def _cmd_clear(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_memory(ctx: CommandContext, args: str) -> None:
+    """显示当前记忆索引（MEMORY.md 的内容）。
+
+    Args:
+        ctx: 命令上下文
+        args: 命令参数（本命令忽略参数）
+
+    Returns:
+        None
+
+    Example:
+        >>> _cmd_memory(ctx, "")
+    """
     from .memory import load_memory_index
 
     if ctx.memory_dir is None:
@@ -243,6 +385,18 @@ def _cmd_memory(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_remember(ctx: CommandContext, args: str) -> None:
+    """将一条笔记保存到每日日志中。
+
+    Args:
+        ctx: 命令上下文
+        args: 要记住的文本内容
+
+    Returns:
+        None
+
+    Example:
+        >>> _cmd_remember(ctx, "用户偏好使用 pytest 而非 unittest")
+    """
     from .memory import append_to_daily_log
 
     if ctx.memory_dir is None:
@@ -256,6 +410,18 @@ def _cmd_remember(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_dream(ctx: CommandContext, args: str) -> None:
+    """执行记忆整理（dream consolidation），将每日日志整合为主题文件。
+
+    Args:
+        ctx: 命令上下文
+        args: 命令参数（本命令忽略参数）
+
+    Returns:
+        None
+
+    Example:
+        >>> _cmd_dream(ctx, "")
+    """
     if ctx.run_dream is None or not callable(ctx.run_dream):
         ctx.console.print("[dim]Dream not available.[/dim]")
         return
@@ -263,7 +429,18 @@ def _cmd_dream(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_skills(ctx: CommandContext, args: str) -> None:
-    """List all available skills."""
+    """列出所有可用的技能（skills）。
+
+    Args:
+        ctx: 命令上下文
+        args: 命令参数（本命令忽略参数）
+
+    Returns:
+        None（直接输出技能列表表格到控制台）
+
+    Example:
+        >>> _cmd_skills(ctx, "")
+    """
     from .skills import list_skills
 
     skills = list_skills(user_invocable_only=True)
@@ -279,7 +456,21 @@ def _cmd_skills(ctx: CommandContext, args: str) -> None:
         hint = f" [{s.argument_hint}]" if s.argument_hint else ""
         table.add_row(f"/{s.name}{hint}", s.source, s.description)
     ctx.console.print(table)
+
+
 def _cmd_cost(ctx: CommandContext, args: str) -> None:
+    """显示当前会话的 token 使用量和费用摘要。
+
+    Args:
+        ctx: 命令上下文
+        args: 命令参数（本命令忽略参数）
+
+    Returns:
+        None
+
+    Example:
+        >>> _cmd_cost(ctx, "")
+    """
     if ctx.cost_tracker is None:
         ctx.console.print("[dim]Cost tracking is not available.[/dim]")
         return
@@ -287,6 +478,22 @@ def _cmd_cost(ctx: CommandContext, args: str) -> None:
 
 
 def _cmd_model(ctx: CommandContext, args: str) -> None:
+    """显示或切换当前使用的 AI 模型。
+
+    如果提供了参数，直接切换到指定模型；
+    如果没有参数且使用 Anthropic 提供商，显示交互式模型选择界面。
+
+    Args:
+        ctx: 命令上下文
+        args: 要切换的模型名称（空则显示交互式选择器）
+
+    Returns:
+        None
+
+    Example:
+        >>> _cmd_model(ctx, "opus")       # 直接切换到 opus
+        >>> _cmd_model(ctx, "")           # 显示交互式选择界面
+    """
     from .config import resolve_model, default_max_tokens_for_model, DEFAULT_MODEL
 
     provider = ctx.app_config.provider
@@ -299,6 +506,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
             f"(max_tokens={default_max_tokens_for_model(actual, provider=provider)})")
         return
 
+    # 非 Anthropic 提供商只显示当前模型信息
     if provider != "anthropic":
         current = ctx.engine.get_model()
         ctx.console.print(
@@ -315,7 +523,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
 
     current = ctx.engine.get_model()
 
-    # Marketing name lookup
+    # 模型营销名称映射表
     _NAMES = {
         "claude-sonnet-4-6": "Sonnet 4.6", "claude-sonnet-4-5": "Sonnet 4.5",
         "claude-sonnet-4": "Sonnet 4", "claude-opus-4-6": "Opus 4.6",
@@ -325,7 +533,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
     }
     display = next((n for p, n in _NAMES.items() if p in current), "Sonnet 4.6")
 
-    # (alias, label, description) — from modelOptions.ts PAYG 1P path
+    # (别名, 标签, 描述) — 来自 modelOptions.ts PAYG 1P 路径
     # 1M context variants omitted: require SDK betas not available in cc-mini
     options = [
         (DEFAULT_MODEL, "Default (recommended)", f"Use the default model (currently {display}) · $3/$15 per Mtok"),
@@ -337,6 +545,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
     effort_levels = ["low", "medium", "high"]
     effort_sym = {"low": "◑", "medium": "◕", "high": "●"}
 
+    # 初始化光标位置为当前模型对应的选项
     cursor = [0]
     for i, (alias, _, _) in enumerate(options):
         if resolve_model(alias) == current:
@@ -347,6 +556,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
     result: list[str | None] = [None]
     max_label = max(len(l) for _, l, _ in options)
 
+    # 设置键盘绑定
     kb = KeyBindings()
 
     @kb.add("up")
@@ -363,6 +573,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
         result[0] = options[cursor[0]][0]
         e.app.exit()
 
+    # 数字键快速选择
     for i in range(min(len(options), 9)):
         @kb.add(str(i + 1))
         def _(e, idx=i):
@@ -375,6 +586,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
     def _(e): e.app.exit()
 
     def _tokens():
+        """生成交互式选择界面的格式化文本 token 列表。"""
         t = [("bold ansibrightcyan", "  Select model\n"),
              ("ansigray", "  Switch between Claude models. Applies to this session and future\n"
                           "  Claude Code sessions. For other/previous model names, specify with --model.\n\n")]
@@ -424,7 +636,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
 # Command registry
 # ---------------------------------------------------------------------------
 
-# (name, description, handler)
+# (name, description, handler) — 命令注册表
 _COMMAND_TABLE: list[tuple[str, str, object]] = [
     ("help",     "Show available commands",                         _cmd_help),
     ("compact",  "Compress conversation context [instructions]",    _cmd_compact),
@@ -439,21 +651,35 @@ _COMMAND_TABLE: list[tuple[str, str, object]] = [
     ("model",   "Show or switch model [model-name]",               _cmd_model),
 ]
 
+# 命令名到处理函数的映射字典
 _HANDLERS: dict[str, object] = {name: handler for name, _, handler in _COMMAND_TABLE}
 
 
 def handle_command(name: str, args: str, ctx: CommandContext) -> bool:
-    """Dispatch slash command. Returns True if handled, False otherwise.
+    """分发斜杠命令。返回 True 表示命令已处理，False 表示未识别。
 
-    If *name* does not match a built-in command, checks the skill registry
-    and executes the skill inline (prompt injection) or forked (isolated turn).
+    如果命令名不匹配内置命令，则尝试从技能注册表中查找并执行。
+
+    Args:
+        name: 命令名称（不含前导 /）
+        args: 命令参数字符串
+        ctx: 命令执行上下文
+
+    Returns:
+        True 如果命令被成功处理，False 如果命令未知
+
+    Example:
+        >>> handle_command("help", "", ctx)
+        True
+        >>> handle_command("unknown_cmd", "", ctx)
+        False
     """
     handler = _HANDLERS.get(name)
     if handler is not None:
         handler(ctx, args)  # type: ignore[operator]
         return True
 
-    # Try as a skill invocation
+    # 尝试作为技能调用
     from .skills import get_skill
     skill = get_skill(name)
     if skill is not None:
@@ -464,13 +690,23 @@ def handle_command(name: str, args: str, ctx: CommandContext) -> bool:
 
 
 def _execute_skill(skill, args: str, ctx: CommandContext) -> bool:
-    """Execute a skill — inline or forked.
+    """执行一个技能 — 内联模式或隔离模式。
 
-    Inline (default): inject the skill prompt as a user message into the
-    current conversation and let the engine process it.
+    内联模式（默认）：将技能提示词注入当前对话，让引擎处理。
+    隔离模式（fork）：在独立的上下文中运行技能（保存消息、清空、执行、恢复原始消息）。
+    匹配 claude-code 的 ``context: 'fork'`` 行为。
 
-    Forked: run the skill in an isolated turn (save messages, clear, run,
-    restore original messages).  Matches claude-code's ``context: 'fork'``.
+    Args:
+        skill: 技能对象
+        args: 传递给技能的参数字符串
+        ctx: 命令执行上下文
+
+    Returns:
+        True 表示技能已执行
+
+    Example:
+        >>> _execute_skill(simplify_skill, "focus on performance", ctx)
+        True
     """
     from .main import run_query
 
@@ -482,17 +718,17 @@ def _execute_skill(skill, args: str, ctx: CommandContext) -> bool:
     ctx.console.print(f"[dim]Running skill: /{skill.name}…[/dim]")
 
     if skill.context == "fork":
-        # Forked execution: isolated turn
+        # 隔离执行：保存当前消息，清空后执行，最后恢复
         saved = list(ctx.engine.get_messages())
         ctx.engine.set_messages([])
         try:
             permissions = ctx.permissions
             run_query(ctx.engine, prompt, print_mode=False, permissions=permissions)
         finally:
-            # Restore original messages (forked result is ephemeral)
+            # 恢复原始消息（隔离执行的结果不保留）
             ctx.engine.set_messages(saved)
     else:
-        # Inline execution: inject prompt into ongoing conversation
+        # 内联执行：将提示词注入正在进行的对话
         permissions = ctx.permissions
         run_query(ctx.engine, prompt, print_mode=False, permissions=permissions)
 

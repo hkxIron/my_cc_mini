@@ -1,4 +1,7 @@
-"""ASCII art sprites for all 18 companion species.
+"""全部 18 种伙伴物种的 ASCII 艺术精灵图模块。
+
+本模块定义了所有伙伴物种的多帧 ASCII 精灵图数据，以及帽子装饰
+和渲染函数。精灵图用于终端中的伙伴可视化显示。
 
 Port of claude-code-main/src/buddy/sprites.ts
 
@@ -12,6 +15,8 @@ from .types import CompanionBones
 
 # ---------------------------------------------------------------------------
 # Bodies: species -> list of frames, each frame is list of 5 strings
+# 精灵体数据：物种 -> 帧列表，每帧为 5 行字符串的列表
+# {E} 占位符在渲染时被替换为实际眼睛字符
 # ---------------------------------------------------------------------------
 
 BODIES: dict[str, list[list[str]]] = {
@@ -21,21 +26,21 @@ BODIES: dict[str, list[list[str]]] = {
             '    __      ',
             '  <({E} )___  ',
             '   (  ._>   ',
-            '    `--\u00b4    ',
+            '    `--´    ',
         ],
         [
             '            ',
             '    __      ',
             '  <({E} )___  ',
             '   (  ._>   ',
-            '    `--\u00b4~   ',
+            '    `--´~   ',
         ],
         [
             '            ',
             '    __      ',
             '  <({E} )___  ',
             '   (  .__>  ',
-            '    `--\u00b4    ',
+            '    `--´    ',
         ],
     ],
     'goose': [
@@ -67,21 +72,21 @@ BODIES: dict[str, list[list[str]]] = {
             '   .----.   ',
             '  ( {E}  {E} )  ',
             '  (      )  ',
-            '   `----\u00b4   ',
+            '   `----´   ',
         ],
         [
             '            ',
             '  .------.  ',
             ' (  {E}  {E}  ) ',
             ' (        ) ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
         [
             '            ',
             '    .--.    ',
             '   ({E}  {E})   ',
             '   (    )   ',
-            '    `--\u00b4    ',
+            '    `--´    ',
         ],
     ],
     'cat': [
@@ -89,21 +94,21 @@ BODIES: dict[str, list[list[str]]] = {
             '            ',
             '   /\\_/\\    ',
             '  ( {E}   {E})  ',
-            '  (  \u03c9  )   ',
+            '  (  ω  )   ',
             '  (")_(")   ',
         ],
         [
             '            ',
             '   /\\_/\\    ',
             '  ( {E}   {E})  ',
-            '  (  \u03c9  )   ',
+            '  (  ω  )   ',
             '  (")_(")~  ',
         ],
         [
             '            ',
             '   /\\-/\\    ',
             '  ( {E}   {E})  ',
-            '  (  \u03c9  )   ',
+            '  (  ω  )   ',
             '  (")_(")   ',
         ],
     ],
@@ -113,21 +118,21 @@ BODIES: dict[str, list[list[str]]] = {
             '  /^\\  /^\\  ',
             ' <  {E}  {E}  > ',
             ' (   ~~   ) ',
-            '  `-vvvv-\u00b4  ',
+            '  `-vvvv-´  ',
         ],
         [
             '            ',
             '  /^\\  /^\\  ',
             ' <  {E}  {E}  > ',
             ' (        ) ',
-            '  `-vvvv-\u00b4  ',
+            '  `-vvvv-´  ',
         ],
         [
             '   ~    ~   ',
             '  /^\\  /^\\  ',
             ' <  {E}  {E}  > ',
             ' (   ~~   ) ',
-            '  `-vvvv-\u00b4  ',
+            '  `-vvvv-´  ',
         ],
     ],
     'octopus': [
@@ -159,7 +164,7 @@ BODIES: dict[str, list[list[str]]] = {
             '   /\\  /\\   ',
             '  (({E})({E}))  ',
             '  (  ><  )  ',
-            '   `----\u00b4   ',
+            '   `----´   ',
         ],
         [
             '            ',
@@ -173,7 +178,7 @@ BODIES: dict[str, list[list[str]]] = {
             '   /\\  /\\   ',
             '  (({E})(-))  ',
             '  (  ><  )  ',
-            '   `----\u00b4   ',
+            '   `----´   ',
         ],
     ],
     'penguin': [
@@ -182,20 +187,20 @@ BODIES: dict[str, list[list[str]]] = {
             '  .---.     ',
             '  ({E}>{E})     ',
             ' /(   )\\    ',
-            '  `---\u00b4     ',
+            '  `---´     ',
         ],
         [
             '            ',
             '  .---.     ',
             '  ({E}>{E})     ',
             ' |(   )|    ',
-            '  `---\u00b4     ',
+            '  `---´     ',
         ],
         [
             '  .---.     ',
             '  ({E}>{E})     ',
             ' /(   )\\    ',
-            '  `---\u00b4     ',
+            '  `---´     ',
             '   ~ ~      ',
         ],
     ],
@@ -227,21 +232,21 @@ BODIES: dict[str, list[list[str]]] = {
             '            ',
             ' {E}    .--.  ',
             '  \\  ( @ )  ',
-            '   \\_`--\u00b4   ',
+            '   \\_`--´   ',
             '  ~~~~~~~   ',
         ],
         [
             '            ',
             '  {E}   .--.  ',
             '  |  ( @ )  ',
-            '   \\_`--\u00b4   ',
+            '   \\_`--´   ',
             '  ~~~~~~~   ',
         ],
         [
             '            ',
             ' {E}    .--.  ',
             '  \\  ( @  ) ',
-            '   \\_`--\u00b4   ',
+            '   \\_`--´   ',
             '   ~~~~~~   ',
         ],
     ],
@@ -297,21 +302,21 @@ BODIES: dict[str, list[list[str]]] = {
             '  n______n  ',
             ' ( {E}    {E} ) ',
             ' (   oo   ) ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
         [
             '            ',
             '  n______n  ',
             ' ( {E}    {E} ) ',
             ' (   Oo   ) ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
         [
             '    ~  ~    ',
             '  u______n  ',
             ' ( {E}    {E} ) ',
             ' (   oo   ) ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
     ],
     'cactus': [
@@ -343,21 +348,21 @@ BODIES: dict[str, list[list[str]]] = {
             '   .[||].   ',
             '  [ {E}  {E} ]  ',
             '  [ ==== ]  ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
         [
             '            ',
             '   .[||].   ',
             '  [ {E}  {E} ]  ',
             '  [ -==- ]  ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
         [
             '     *      ',
             '   .[||].   ',
             '  [ {E}  {E} ]  ',
             '  [ ==== ]  ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
     ],
     'rabbit': [
@@ -412,21 +417,21 @@ BODIES: dict[str, list[list[str]]] = {
             '  /\\    /\\  ',
             ' ( {E}    {E} ) ',
             ' (   ..   ) ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
         [
             '            ',
             '  /\\    /|  ',
             ' ( {E}    {E} ) ',
             ' (   ..   ) ',
-            '  `------\u00b4  ',
+            '  `------´  ',
         ],
         [
             '            ',
             '  /\\    /\\  ',
             ' ( {E}    {E} ) ',
             ' (   ..   ) ',
-            '  `------\u00b4~ ',
+            '  `------´~ ',
         ],
     ],
     'pikachu': [
@@ -451,7 +456,8 @@ BODIES: dict[str, list[list[str]]] = {
 }
 
 # ---------------------------------------------------------------------------
-# Hat lines
+# Hat lines（帽子装饰行）
+# 每种帽子对应一行 ASCII 装饰文本，替换精灵图的第 0 行
 # ---------------------------------------------------------------------------
 
 HAT_LINES: dict[str, str] = {
@@ -466,24 +472,43 @@ HAT_LINES: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Render functions
+# Render functions（渲染函数）
 # ---------------------------------------------------------------------------
 
 
 def render_sprite(bones: CompanionBones, frame: int = 0) -> list[str]:
-    """Render a sprite for the given companion bones and animation frame.
+    """渲染指定伙伴骨架和动画帧的精灵图。
+
+    将 {E} 占位符替换为实际眼睛字符，如有帽子则替换第 0 行，
+    如果所有帧的第 0 行都为空则移除该行以节省空间。
 
     Port of sprites.ts renderSprite().
+
+    Args:
+        bones: 伙伴骨架数据（包含物种、眼睛、帽子等信息）
+        frame: 动画帧索引（超出范围时取模）
+
+    Returns:
+        渲染后的字符串行列表（通常 4-5 行）
+
+    Example:
+        >>> bones = CompanionBones(rarity='common', species='duck', eye='·', hat='none', shiny=False, stats={})
+        >>> lines = render_sprite(bones, frame=0)
+        >>> len(lines)
+        4
     """
     frames = BODIES[bones.species]
-    body = frames[frame % len(frames)]
+    body = frames[frame % len(frames)]  # 取模确保不越界
+    # 将 {E} 占位符替换为实际眼睛字符
     lines = [line.replace('{E}', bones.eye) for line in body]
 
     # Replace hat line if line 0 is blank and hat is not 'none'
+    # 如果第 0 行为空且有帽子，则用帽子装饰行替换
     if bones.hat != 'none' and not lines[0].strip():
         lines[0] = HAT_LINES[bones.hat]
 
     # Drop blank hat slot if ALL frames have blank line 0
+    # 如果该物种所有帧的第 0 行都为空（即没有任何帧使用第 0 行），则移除以节省垂直空间
     if not lines[0].strip() and all(not f[0].strip() for f in frames):
         lines = lines[1:]
 
@@ -491,13 +516,38 @@ def render_sprite(bones: CompanionBones, frame: int = 0) -> list[str]:
 
 
 def sprite_frame_count(species: str) -> int:
+    """获取指定物种的精灵图帧数。
+
+    Args:
+        species: 物种名称
+
+    Returns:
+        该物种的动画帧总数
+
+    Example:
+        >>> sprite_frame_count('duck')
+        3
+    """
     return len(BODIES[species])
 
 
 def render_face(bones: CompanionBones) -> str:
-    """Render a compact one-line face for the companion.
+    """渲染伙伴的紧凑单行表情符号。
+
+    每个物种有独特的表情格式，用于列表视图等空间紧凑的场景。
 
     Port of sprites.ts renderFace().
+
+    Args:
+        bones: 伙伴骨架数据
+
+    Returns:
+        单行表情字符串
+
+    Example:
+        >>> bones = CompanionBones(rarity='common', species='cat', eye='·', hat='none', shiny=False, stats={})
+        >>> render_face(bones)
+        '=·ω·='
     """
     e = bones.eye
     s = bones.species
@@ -506,7 +556,7 @@ def render_face(bones: CompanionBones) -> str:
     if s == 'blob':
         return f'({e}{e})'
     if s == 'cat':
-        return f'={e}\u03c9{e}='
+        return f'={e}ω{e}='
     if s == 'dragon':
         return f'<{e}~{e}>'
     if s == 'octopus':
@@ -537,4 +587,4 @@ def render_face(bones: CompanionBones) -> str:
         return f'({e}.{e})'
     if s == 'pikachu':
         return '⠸⣠⡶⠄⡠⢶⡄⠸'
-    return f'({e}{e})'
+    return f'({e}{e})'  # 未知物种的默认表情

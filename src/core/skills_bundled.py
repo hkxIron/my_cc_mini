@@ -1,4 +1,12 @@
-"""Bundled skills — built-in skills shipped with cc-mini.
+"""内置技能模块 — cc-mini 自带的预定义技能。
+
+本模块定义了 cc-mini 启动时注册的内置技能，包括：
+- /simplify：代码审查与清理
+- /review：代码审查（仅报告，不修改）
+- /commit：生成提交消息并提交
+- /test：运行测试套件并分析结果
+
+每个技能通过 ``register_skill()`` 在启动时注册到全局注册表。
 
 Modelled after claude-code's ``src/skills/bundled/`` directory.
 Each skill is registered via ``register_skill()`` during startup.
@@ -57,6 +65,21 @@ $ARGUMENTS\
 
 
 def _simplify_prompt(args: str) -> str:
+    """生成 /simplify 技能的提示词。
+
+    如果提供了参数，作为额外关注点添加到提示词末尾。
+
+    Args:
+        args: 用户指定的额外关注点
+
+    Returns:
+        完整的 simplify 提示词
+
+    Example:
+        >>> prompt = _simplify_prompt("focus on performance")
+        >>> "Additional Focus" in prompt
+        True
+    """
     text = _SIMPLIFY_PROMPT
     if args:
         text = text.replace("$ARGUMENTS",
@@ -95,6 +118,21 @@ $ARGUMENTS\
 
 
 def _review_prompt(args: str) -> str:
+    """生成 /review 技能的提示词。
+
+    如果提供了参数，作为额外关注点添加到提示词末尾。
+
+    Args:
+        args: 用户指定的额外关注点
+
+    Returns:
+        完整的 review 提示词
+
+    Example:
+        >>> prompt = _review_prompt("focus on security")
+        >>> "Additional Focus" in prompt
+        True
+    """
     text = _REVIEW_PROMPT
     if args:
         text = text.replace("$ARGUMENTS",
@@ -132,6 +170,21 @@ $ARGUMENTS\
 
 
 def _commit_prompt(args: str) -> str:
+    """生成 /commit 技能的提示词。
+
+    如果提供了参数，作为用户指令添加到提示词末尾。
+
+    Args:
+        args: 用户指定的提交说明
+
+    Returns:
+        完整的 commit 提示词
+
+    Example:
+        >>> prompt = _commit_prompt("fix: resolve login bug")
+        >>> "User Instructions" in prompt
+        True
+    """
     text = _COMMIT_PROMPT
     if args:
         text = text.replace("$ARGUMENTS",
@@ -167,6 +220,21 @@ $ARGUMENTS\
 
 
 def _test_prompt(args: str) -> str:
+    """生成 /test 技能的提示词。
+
+    如果提供了参数，作为具体测试指令添加到提示词末尾。
+
+    Args:
+        args: 用户指定的测试过滤条件或指令
+
+    Returns:
+        完整的 test 提示词
+
+    Example:
+        >>> prompt = _test_prompt("only run unit tests")
+        >>> "Specific Instructions" in prompt
+        True
+    """
     text = _TEST_PROMPT
     if args:
         text = text.replace("$ARGUMENTS",
@@ -181,7 +249,23 @@ def _test_prompt(args: str) -> str:
 # ---------------------------------------------------------------------------
 
 def register_bundled_skills() -> None:
-    """Register all built-in skills. Called once at startup."""
+    """注册所有内置技能。在应用启动时调用一次。
+
+    注册的技能包括：
+    - simplify: 代码审查与自动修复
+    - review: 代码审查（仅报告）
+    - commit: 生成并执行 git commit
+    - test: 运行测试套件并分析
+
+    Returns:
+        None
+
+    Example:
+        >>> register_bundled_skills()
+        >>> from .skills import get_skill
+        >>> get_skill("simplify") is not None
+        True
+    """
     register_skill(Skill(
         name="simplify",
         description="Review changed code for reuse, quality, and efficiency, then fix issues found",

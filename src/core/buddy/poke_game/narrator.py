@@ -2,6 +2,13 @@
 
 Uses a dedicated OpenAI LLMClient. When LLM is unavailable, falls back to
 pre-written narrative templates so the game can run offline.
+
+本模块实现了游戏的叙事系统：
+- 优先使用 LLM（gpt-5-mini）生成动态叙事和事件
+- LLM 不可用时自动回退到预写模板
+- 支持对话历史管理和自动摘要压缩
+- 解析 LLM 返回的结构化事件数据（JSON格式）
+- 提供到达叙事、探索叙事、NPC对话、休息叙事等接口
 """
 from __future__ import annotations
 
@@ -16,6 +23,7 @@ from .types import GameSession, Item, Skill, NPC, ELEMENTS, RARITIES
 # Fallback narrative templates (by region, ~40 total)
 # ---------------------------------------------------------------------------
 
+# 各区域的备用叙事模板（LLM 不可用时使用）
 _TEMPLATES: dict[str, list[str]] = {
     "幽暗森林": [
         "{name}穿过茂密的灌木丛，脚下踩着松软的落叶。一束阳光穿透树冠，照亮了前方的小路。",
@@ -69,7 +77,7 @@ _TEMPLATES: dict[str, list[str]] = {
     ],
 }
 
-# Flat list for generic fallback
+# Flat list for generic fallback（扁平化模板列表，用于通用备用）
 _ALL_TEMPLATES: list[str] = []
 for _tpls in _TEMPLATES.values():
     _ALL_TEMPLATES.extend(_tpls)
@@ -78,6 +86,7 @@ for _tpls in _TEMPLATES.values():
 # Fallback item/skill pools
 # ---------------------------------------------------------------------------
 
+# 备用物品池（LLM 不可用时随机生成物品事件使用）
 _FALLBACK_ITEMS: list[dict[str, str]] = [
     {"name": "生命草", "rarity": "common", "effect": "HP+10", "description": "恢复少量生命的草药"},
     {"name": "铁矿碎片", "rarity": "common", "effect": "DEF+1", "description": "普通的铁矿碎片"},
@@ -92,6 +101,7 @@ _FALLBACK_ITEMS: list[dict[str, str]] = [
     {"name": "时间沙漏", "rarity": "legendary", "effect": "SPD+10", "description": "扭曲时间的神器"},
 ]
 
+# 备用技能池
 _FALLBACK_SKILLS: list[dict[str, Any]] = [
     {"name": "火球术", "power": 15, "element": "fire", "description": "发射一团小火球"},
     {"name": "治愈之光", "power": 10, "element": "light", "description": "温柔的治愈光芒"},
@@ -110,13 +120,34 @@ _FALLBACK_SKILLS: list[dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 class Narrator:
-    """LLM-driven narrator with fallback to templates."""
+    """
+    LLM 驱动的叙事者，带有模板备用机制。
+
+    优先调用 LLM 生成动态叙事文本和游戏事件，
+    当 LLM 不可用（网络错误、API 异常等）时自动回退到预写模板。
+    支持对话历史管理和自动摘要压缩以控制上下文长度。
+
+    Args:
+        companion_name: 伙伴名称
+        companion_species: 伙伴种族
+
+    Example:
+        >>> narrator = Narrator("皮卡", "电鼠")
+        >>> text = narrator.narrate_arrival(session)
+    """
 
     _MODEL = "gpt-5-mini"
-    _MAX_HISTORY = 20
-    _SUMMARY_THRESHOLD = 15
+    _MAX_HISTORY = 20  # 最大对话历史条数
+    _SUMMARY_THRESHOLD = 15  # 触发摘要压缩的阈值
 
     def __init__(self, companion_name: str, companion_species: str):
+        """
+        初始化叙事者。
+
+        Args:
+            companion_name: 伙伴名称
+            companion_species: 伙伴种族
+        """
         self._name = companion_name
         self._species = companion_species
         self._messages: list[dict[str, str]] = []
@@ -126,7 +157,7 @@ class Narrator:
         self._init_client()
 
     def _init_client(self) -> None:
-        """Try to create an OpenAI LLMClient."""
+        """尝试创建 LLM 客户端。初始化失败则标记 LLM 不可用。"""
         try:
             from ...llm import LLMClient
             self._client = LLMClient(provider="openai")
@@ -135,6 +166,15 @@ class Narrator:
             self._llm_available = False
 
     def _system_prompt(self, session: GameSession) -> str:
+        """
+        构建 LLM 系统提示词，包含当前游戏状态上下文。
+
+        Args:
+            session: 当前游戏会话
+
+        Returns:
+            完整的系统提示词字符串
+        """
         items_str = ", ".join(i.name for i in session.inventory[:10]) or "空"
         skills_str = ", ".join(s.name for s in session.skills[:10]) or "无"
         badges_owned, badges_total = len(session.badges), 32
@@ -168,7 +208,18 @@ class Narrator:
         )
 
     def _call_llm(self, user_msg: str, session: GameSession) -> str | None:
-        """Call LLM, return raw response text or None on failure."""
+        """
+        调用 LLM 获取叙事回复。
+
+        管理对话历史，自动触发摘要压缩。
+
+        Args:
+            user_msg: 用户/系统提供的叙事提示
+            session: 当前游戏会话
+
+        Returns:
+            LLM 的回复文本；失败时返回 None
+        """
         if not self._llm_available or not self._client:
             return None
         try:
@@ -179,6 +230,7 @@ class Narrator:
                 system=self._system_prompt(session),
                 messages=self._messages[-self._MAX_HISTORY:],
             )
+            # 从响应中提取文本内容
             text = ""
             for block in response.content:
                 if isinstance(block, dict) and block.get("type") == "text":
@@ -195,15 +247,22 @@ class Narrator:
             return None
 
     def _maybe_summarize(self, session: GameSession) -> None:
-        """Summarize old messages if history is too long."""
+        """
+        当对话历史过长时自动进行摘要压缩。
+
+        将较旧的 10 条消息摘要为一段紧凑叙事，保留关键事件信息。
+
+        Args:
+            session: 当前游戏会话
+        """
         if len(self._messages) < self._SUMMARY_THRESHOLD:
             return
-        # Take older messages for summary
+        # Take older messages for summary（提取较旧的消息进行摘要）
         to_summarize = self._messages[:10]
         self._messages = self._messages[10:]
 
         if not self._llm_available or not self._client:
-            # Offline: just concatenate truncated
+            # Offline: just concatenate truncated（离线模式：简单截断拼接）
             texts = [m["content"][:100] for m in to_summarize if m["role"] == "assistant"]
             self._summary += " ".join(texts)[:500]
             return
@@ -227,6 +286,7 @@ class Narrator:
             if text.strip():
                 self._summary = text.strip()[:500]
         except Exception:
+            # 摘要失败时使用简单截断
             texts = [m["content"][:100] for m in to_summarize if m["role"] == "assistant"]
             self._summary += " ".join(texts)[:500]
 
@@ -235,7 +295,20 @@ class Narrator:
     # ------------------------------------------------------------------
 
     def narrate_arrival(self, session: GameSession) -> str:
-        """Generate narrative for arriving at a new location."""
+        """
+        生成到达新地点时的叙事文本。
+
+        Args:
+            session: 当前游戏会话
+
+        Returns:
+            到达场景的叙事文本
+
+        Example:
+            >>> text = narrator.narrate_arrival(session)
+            >>> "林间小径" in text or len(text) > 0
+            True
+        """
         loc = session.location
         if not loc:
             return f"{self._name}迷失了方向..."
@@ -244,11 +317,24 @@ class Narrator:
         result = self._call_llm(prompt, session)
         if result:
             return self._extract_narrative(result)
-        # Fallback
+        # Fallback（回退到模板）
         return self._fallback_narrative(loc.region, session)
 
     def narrate_exploration(self, session: GameSession) -> tuple[str, list[dict]]:
-        """Generate exploration narrative + events."""
+        """
+        生成探索过程的叙事文本和随机事件。
+
+        Args:
+            session: 当前游戏会话
+
+        Returns:
+            元组 (narrative_text, events_list)：叙事文本和事件字典列表
+
+        Example:
+            >>> narrative, events = narrator.narrate_exploration(session)
+            >>> len(narrative) > 0
+            True
+        """
         loc = session.location
         if not loc:
             return f"{self._name}四处张望...", []
@@ -262,14 +348,27 @@ class Narrator:
             narrative, events = self._parse_response(result)
             return narrative, events
 
-        # Fallback: template + random event
+        # Fallback: template + random event（回退：模板 + 随机事件）
         narrative = self._fallback_narrative(loc.region, session)
         events = self._fallback_events(loc, session)
         return narrative, events
 
     def narrate_npc_dialogue(self, npc: NPC, player_msg: str,
                               session: GameSession) -> str:
-        """Generate NPC dialogue."""
+        """
+        生成 NPC 对话回复。
+
+        Args:
+            npc: NPC 实例
+            player_msg: 玩家对 NPC 说的话
+            session: 当前游戏会话
+
+        Returns:
+            NPC 的回复文本
+
+        Example:
+            >>> reply = narrator.narrate_npc_dialogue(npc, "你好", session)
+        """
         prompt = (
             f"{self._name}对{npc.name}（{npc.species}，性格：{npc.personality}，"
             f"态度：{npc.disposition}）说：'{player_msg}'。"
@@ -278,7 +377,7 @@ class Narrator:
         result = self._call_llm(prompt, session)
         if result:
             return self._extract_narrative(result)
-        # Fallback
+        # Fallback（根据 NPC 态度返回固定回复）
         if npc.disposition == "friendly":
             return f"{npc.name}友好地微笑：\"很高兴见到你，{self._name}。\""
         elif npc.disposition == "hostile":
@@ -286,7 +385,18 @@ class Narrator:
         return f"{npc.name}点了点头：\"嗯。\""
 
     def narrate_rest(self, session: GameSession) -> str:
-        """Generate rest narrative."""
+        """
+        生成休息时的叙事文本。
+
+        Args:
+            session: 当前游戏会话
+
+        Returns:
+            休息场景的叙事文本
+
+        Example:
+            >>> text = narrator.narrate_rest(session)
+        """
         prompt = f"{self._name}在{session.location.name if session.location else '此处'}休息了一会儿。"
         result = self._call_llm(prompt, session)
         if result:
@@ -298,11 +408,24 @@ class Narrator:
     # ------------------------------------------------------------------
 
     def _parse_response(self, text: str) -> tuple[str, list[dict]]:
-        """Parse LLM response into narrative + events."""
+        """
+        解析 LLM 回复，分离叙事文本和事件数据。
+
+        从回复中提取 ```events ... ``` 代码块中的 JSON 事件数据。
+
+        Args:
+            text: LLM 的完整回复文本
+
+        Returns:
+            元组 (narrative, events)：纯叙事文本和经过验证的事件列表（最多2个）
+
+        Example:
+            >>> narrative, events = narrator._parse_response(llm_text)
+        """
         events: list[dict] = []
         narrative = text
 
-        # Extract ```events ... ``` block
+        # Extract ```events ... ``` block（提取事件代码块）
         pattern = r"```events?\s*\n(.*?)\n```"
         match = re.search(pattern, text, re.DOTALL)
         if match:
@@ -318,10 +441,22 @@ class Narrator:
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        return narrative, events[:2]  # cap at 2 events
+        return narrative, events[:2]  # cap at 2 events（限制最多2个事件）
 
     def _validate_event(self, event: dict) -> bool:
-        """Validate event against expected schema."""
+        """
+        验证事件字典是否符合预期的数据结构。
+
+        Args:
+            event: 待验证的事件字典
+
+        Returns:
+            通过验证返回 True
+
+        Example:
+            >>> narrator._validate_event({"type": "item", "name": "x", "rarity": "common", "effect": "HP+1"})
+            True
+        """
         if not isinstance(event, dict):
             return False
         etype = event.get("type")
@@ -336,7 +471,19 @@ class Narrator:
         return False
 
     def _extract_narrative(self, text: str) -> str:
-        """Strip events block from response, return just narrative."""
+        """
+        从 LLM 回复中去除事件代码块，只保留纯叙事文本。
+
+        Args:
+            text: LLM 的完整回复文本
+
+        Returns:
+            去除事件块后的纯叙事文本
+
+        Example:
+            >>> narrator._extract_narrative("故事内容...```events\n[]\n```")
+            '故事内容...'
+        """
         pattern = r"```events?\s*\n.*?\n```"
         return re.sub(pattern, "", text, flags=re.DOTALL).strip()
 
@@ -345,6 +492,19 @@ class Narrator:
     # ------------------------------------------------------------------
 
     def _fallback_narrative(self, region: str, session: GameSession) -> str:
+        """
+        使用预写模板生成备用叙事文本。
+
+        Args:
+            region: 当前区域名
+            session: 当前游戏会话
+
+        Returns:
+            填充了伙伴名称和地点名的叙事文本
+
+        Example:
+            >>> text = narrator._fallback_narrative("幽暗森林", session)
+        """
         templates = _TEMPLATES.get(region, _ALL_TEMPLATES)
         template = random.choice(templates)
         loc_name = session.location.name if session.location else "这里"
@@ -352,8 +512,25 @@ class Narrator:
 
     def _fallback_events(self, loc: 'from .types import Location',
                           session: GameSession) -> list[dict]:
-        """Generate random events based on location weights."""
+        """
+        根据地点事件权重随机生成备用事件。
+
+        使用地点配置的 event_weights 来决定生成何种类型的事件。
+
+        Args:
+            loc: 当前地点实例
+            session: 当前游戏会话
+
+        Returns:
+            事件字典列表（0-1个事件）
+
+        Example:
+            >>> events = narrator._fallback_events(location, session)
+            >>> len(events) <= 1
+            True
+        """
         weights = loc.event_weights
+        # 按权重累积概率选择事件类型
         roll = random.random()
         cumulative = 0.0
         chosen = "nothing"
@@ -378,6 +555,7 @@ class Narrator:
         elif chosen == "tickets":
             amount = random.randint(1, 3)
             lck = session.stats.get("LCK", 10)
+            # LCK 高于 30 时额外奖励 1 张券
             if lck > 30:
                 amount += 1
             return [{"type": "tickets", "amount": amount}]

@@ -1,3 +1,18 @@
+"""
+cc-mini 主入口模块。
+
+本模块实现了 cc-mini 的命令行交互式 REPL（Read-Eval-Print Loop），
+包括用户输入解析、模型查询调度、工具调用展示、自动上下文压缩、
+会话管理、伴侣（buddy）系统集成以及沙箱命令处理等核心功能。
+
+主要组件：
+- _SlashCommandCompleter: 斜杠命令自动补全器
+- _bordered_prompt: 带边框的交互式输入提示
+- _SpinnerManager: Rich 加载动画管理器
+- run_query: 单轮对话执行入口
+- main: 程序主入口函数
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -82,7 +97,12 @@ _DOUBLE_PRESS_TIMEOUT_MS = 0.8
 # ---------------------------------------------------------------------------
 
 class _SlashCommandCompleter(Completer):
-    """Autocomplete for slash commands. Triggers when input starts with "/"."""
+    """
+    斜杠命令自动补全器。
+
+    当用户输入以 "/" 开头时触发补全建议，包含内置命令和动态发现的 skill 命令。
+    对应 claude-code-main 的 commandSuggestions.ts 行为。
+    """
 
     # (name, description) — built-in + buddy
     BUILTIN_COMMANDS: list[tuple[str, str]] = [
@@ -107,10 +127,26 @@ class _SlashCommandCompleter(Completer):
     ]
 
     def get_completions(self, document: Document, complete_event):
+        """
+        根据当前输入文本生成补全建议。
+
+        Args:
+            document: 当前输入文档对象，包含光标位置信息
+            complete_event: 补全事件对象
+
+        Returns:
+            生成器，逐个 yield Completion 对象
+
+        Example:
+            >>> completer = _SlashCommandCompleter()
+            >>> list(completer.get_completions(Document("/he"), None))
+            [Completion('/help', ...)]
+        """
         text = document.text_before_cursor.lstrip()
         if not text.startswith('/'):
             return
 
+        # 提取 "/" 后面的查询字符串，用于匹配命令
         query = text[1:].lower()
 
         # Built-in commands
@@ -159,11 +195,29 @@ def _bordered_prompt(
     refresh_interval: float | None = None,
     terminal_mode_ref: list | None = None,
 ) -> str:
-    """Prompt with bordered input box that adapts to content height.
+    """
+    带边框的交互式输入提示框。
 
-    terminal_mode_ref is a mutable [bool] list so '!' can toggle it in-place.
+    使用 prompt_toolkit 构建一个自适应高度的输入框，支持语法高亮、自动补全、
+    终端模式切换等功能。对应 claude-code-main 的 PromptInput.tsx。
 
-    Raises KeyboardInterrupt on Ctrl+C, EOFError on Ctrl+D with empty buffer.
+    Args:
+        con: Rich Console 实例，用于终端输出
+        history: 文件历史记录对象，用于输入历史的上下翻页
+        completer: 自动补全器
+        animator_toolbar: 可选的底部工具栏动画回调函数
+        refresh_interval: 界面刷新间隔（秒），用于动画
+        terminal_mode_ref: 可变的 [bool] 列表，用于在按键回调中原地切换终端模式
+
+    Returns:
+        用户输入的文本字符串
+
+    Raises:
+        KeyboardInterrupt: 用户按下 Ctrl+C 时抛出
+        EOFError: 用户在空缓冲区按下 Ctrl+D 时抛出
+
+    Example:
+        >>> text = _bordered_prompt(Console(), history=FileHistory("/tmp/h"))
     """
     import os
 
@@ -174,8 +228,9 @@ def _bordered_prompt(
         return terminal_mode_ref[0]
 
     def _accept(b):
+        """接受当前输入并退出应用。"""
         get_app().exit(result=b.text)
-        return True  # keep text in buffer so final render preserves input
+        return True  # 保留文本在缓冲区，以便最终渲染保留输入内容
 
     buf = Buffer(
         history=history,
@@ -185,10 +240,10 @@ def _bordered_prompt(
     )
 
     def _trigger_completion_next_tick():
-        """Schedule start_completion on the next event-loop tick.
+        """
+        在下一个事件循环 tick 中调度补全启动。
 
-        This avoids the race with prompt_toolkit's internal completion reset
-        that happens synchronously during text insertion.
+        避免与 prompt_toolkit 内部在文本插入时同步触发的补全重置产生竞争条件。
         """
         import asyncio
         try:
@@ -198,36 +253,39 @@ def _bordered_prompt(
             pass
 
     def _on_text_changed(_buf):
-        """Trigger completion popup when input starts with '/'."""
+        """当输入以 '/' 开头时触发补全弹窗。"""
         if _buf.text.lstrip().startswith('/'):
             _trigger_completion_next_tick()
 
     buf.on_text_changed += _on_text_changed
 
     def _top():
+        """生成输入框顶部边框的格式化文本。"""
         try:
             w = os.get_terminal_size().columns
         except OSError:
             w = 80
-        fill = "\u2500" * max(0, w - 1)
+        fill = "─" * max(0, w - 1)
         if _is_terminal():
-            return [('bold fg:ansiyellow', f'\u256d{fill}')]
-        return [('bold fg:ansicyan', f'\u256d{fill}')]
+            return [('bold fg:ansiyellow', f'╭{fill}')]
+        return [('bold fg:ansicyan', f'╭{fill}')]
 
     def _bot():
+        """生成输入框底部边框及提示信息的格式化文本。"""
         try:
             w = os.get_terminal_size().columns
         except OSError:
             w = 80
         if _is_terminal():
-            hints = "\u2500 TERMINAL MODE \u00b7 ! to exit \u00b7 Enter run "
-            fill = "\u2500" * max(0, w - 1 - len(hints))
-            parts: list[tuple[str, str]] = [('fg:ansiyellow', f'\u2570{hints}{fill}')]
+            hints = "─ TERMINAL MODE · ! to exit · Enter run "
+            fill = "─" * max(0, w - 1 - len(hints))
+            parts: list[tuple[str, str]] = [('fg:ansiyellow', f'╰{hints}{fill}')]
         else:
-            hints = "\u2500 Enter send \u00b7 Alt+Enter newline \u00b7 ! shell \u00b7 / commands "
-            fill = "\u2500" * max(0, w - 1 - len(hints))
-            parts: list[tuple[str, str]] = [('fg:ansicyan', f'\u2570{hints}{fill}')]
+            hints = "─ Enter send · Alt+Enter newline · ! shell · / commands "
+            fill = "─" * max(0, w - 1 - len(hints))
+            parts: list[tuple[str, str]] = [('fg:ansicyan', f'╰{hints}{fill}')]
 
+        # 如果有动画工具栏，附加到底部边框下方
         if animator_toolbar:
             extra = animator_toolbar()
             if extra:
@@ -236,7 +294,7 @@ def _bordered_prompt(
         return parts
 
     def _line_prefix(lineno, wrap_count):
-        """First visual line gets '> ' or '$ ', all others get '  ' padding."""
+        """第一行显示 '> ' 或 '$ ' 前缀，其余行用空格对齐。"""
         if lineno == 0 and wrap_count == 0:
             if _is_terminal():
                 return [('bold fg:ansiyellow', '$ ')]
@@ -269,15 +327,17 @@ def _bordered_prompt(
 
     @kb.add('!')
     def _(event):
+        """感叹号键：空输入时切换终端模式，非空时正常插入字符。"""
         if not buf.text:
             # Toggle terminal mode in-place, no submit
             terminal_mode_ref[0] = not terminal_mode_ref[0]
-            event.app.invalidate()  # force UI refresh for color change
+            event.app.invalidate()  # 强制刷新 UI 以切换颜色
         else:
             buf.insert_text('!')
 
     @kb.add('enter')
     def _(event):
+        """回车键：反斜杠续行时插入换行，否则提交输入。"""
         # Feature: backslash + Enter = newline continuation
         # Check at key-binding level to avoid buffer.reset() clearing text
         if buf.text.endswith('\\'):
@@ -288,14 +348,17 @@ def _bordered_prompt(
 
     @kb.add('escape', 'enter')
     def _(event):
+        """Alt+Enter：插入换行（多行输入）。"""
         buf.insert_text('\n')
 
     @kb.add('c-c')
     def _(event):
+        """Ctrl+C：抛出 KeyboardInterrupt 中断当前操作。"""
         event.app.exit(exception=KeyboardInterrupt())
 
     @kb.add('c-d')
     def _(event):
+        """Ctrl+D：空缓冲区时抛出 EOFError 退出 REPL。"""
         if not buf.text:
             event.app.exit(exception=EOFError())
 
@@ -310,6 +373,24 @@ def _bordered_prompt(
 
 
 def _tool_preview(tool_name: str, tool_input: dict) -> str:
+    """
+    生成工具调用的简短预览文本。
+
+    根据工具类型提取最关键的参数信息，用于在控制台显示工具调用进度。
+
+    Args:
+        tool_name: 工具名称，如 "Bash"、"Read"、"Edit" 等
+        tool_input: 工具输入参数字典
+
+    Returns:
+        截断后的预览字符串，最长 80 个字符
+
+    Example:
+        >>> _tool_preview("Bash", {"command": "ls -la"})
+        'ls -la'
+        >>> _tool_preview("Read", {"file_path": "/very/long/path/to/file.py"})
+        '/very/long/path/to/file.py'
+    """
     if tool_name == "Bash":
         cmd = tool_input.get("command", "")
         return cmd[:80] + ("…" if len(cmd) > 80 else "")
@@ -321,14 +402,31 @@ def _tool_preview(tool_name: str, tool_input: dict) -> str:
     return ""
 
 
+# 支持的图片文件扩展名集合
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+# 匹配 @path 格式的图片引用正则表达式
 _IMG_PATH_RE = re.compile(r"@(\S+)")
 
 
 def _parse_input(text: str) -> str | list:
-    """Parse user input, extracting @path image references into content blocks.
+    """
+    解析用户输入，将 @path 格式的图片引用提取为内容块。
 
-    Returns plain string if no images, or a list of content blocks if images found.
+    支持在文本中通过 @/path/to/image.png 语法引用本地图片，
+    图片会被 base64 编码后作为多模态内容块发送给模型。
+
+    Args:
+        text: 用户原始输入文本
+
+    Returns:
+        如果不包含图片引用，返回原始字符串；
+        如果包含图片引用，返回内容块列表（含 image 和 text 类型块）
+
+    Example:
+        >>> _parse_input("hello world")
+        'hello world'
+        >>> _parse_input("分析这张图 @screenshot.png")
+        [{"type": "image", "source": {...}}, {"type": "text", "text": "分析这张图"}]
     """
     matches = list(_IMG_PATH_RE.finditer(text))
     if not matches:
@@ -337,11 +435,13 @@ def _parse_input(text: str) -> str | list:
     image_blocks = []
     for m in matches:
         fpath = Path(m.group(1))
+        # 检查文件扩展名是否为支持的图片格式
         if not fpath.suffix.lower() in _IMAGE_EXTS:
             continue
         if not fpath.exists():
             continue
         media_type = mimetypes.guess_type(str(fpath))[0] or "image/png"
+        # 将图片文件读取并 base64 编码
         data = base64.standard_b64encode(fpath.read_bytes()).decode("ascii")
         image_blocks.append({
             "type": "image",
@@ -351,7 +451,7 @@ def _parse_input(text: str) -> str | list:
     if not image_blocks:
         return text
 
-    # Remove @path tokens from text
+    # 从文本中移除 @path 令牌
     cleaned = _IMG_PATH_RE.sub("", text).strip()
     content: list[dict] = list(image_blocks)
     if cleaned:
@@ -360,18 +460,37 @@ def _parse_input(text: str) -> str | list:
 
 
 class _SpinnerManager:
-    """Manages a Rich Live spinner that shows while waiting for API/tool responses.
+    """
+    Rich Live 加载动画管理器。
 
-    Matches claude-code-main's spinner behavior: show a spinning indicator
-    with contextual text while the model is thinking or tools are executing.
+    在等待 API 响应或工具执行时显示旋转加载指示器，
+    对应 claude-code-main 的 spinner 行为。
+
+    Example:
+        >>> spinner = _SpinnerManager(Console())
+        >>> spinner.start("Thinking...")
+        >>> spinner.update("Running tool...")
+        >>> spinner.stop()
     """
 
     def __init__(self, console: Console):
+        """
+        初始化 SpinnerManager。
+
+        Args:
+            console: Rich Console 实例，用于渲染动画
+        """
         self._console = console
         self._live: Live | None = None
         self._spinner_text = "Thinking…"
 
     def start(self, text: str = "Thinking…"):
+        """
+        启动加载动画。
+
+        Args:
+            text: 动画旁边显示的提示文本
+        """
         self._spinner_text = text
         self._live = Live(
             Spinner("dots", text=Text(self._spinner_text, style="dim")),
@@ -381,6 +500,12 @@ class _SpinnerManager:
         self._live.start()
 
     def update(self, text: str):
+        """
+        更新加载动画的提示文本。
+
+        Args:
+            text: 新的提示文本
+        """
         self._spinner_text = text
         if self._live is not None:
             self._live.update(
@@ -388,8 +513,9 @@ class _SpinnerManager:
             )
 
     def stop(self):
+        """停止并清除加载动画。"""
         if self._live is not None:
-            # Clear spinner line: update to empty then stop
+            # 先更新为空内容再停止，清除动画行
             self._live.update("")
             self._live.stop()
             self._live = None
@@ -397,7 +523,21 @@ class _SpinnerManager:
 
 def run_query(engine: Engine, user_input: str | list, print_mode: bool,
               permissions: PermissionChecker | None = None) -> None:
-    """Run a single turn. Ctrl+C or Esc cancels the active turn."""
+    """
+    执行单轮对话查询。
+
+    处理用户输入，通过 Engine 提交给模型，流式输出响应文本，
+    并处理工具调用。支持通过 Ctrl+C 或 Esc 取消当前轮次。
+
+    Args:
+        engine: 对话引擎实例
+        user_input: 用户输入文本或多模态内容块列表
+        print_mode: 是否为纯文本打印模式（非交互式）
+        permissions: 权限检查器，用于工具调用授权
+
+    Example:
+        >>> run_query(engine, "Hello", print_mode=False, permissions=checker)
+    """
     listener = EscListener(on_cancel=engine.abort)
     if permissions:
         permissions.set_esc_listener(listener)
@@ -411,6 +551,7 @@ def run_query(engine: Engine, user_input: str | list, print_mode: bool,
             spinner.start("Thinking…")
 
             for event in engine.submit(user_input):
+                # 在流式输出期间检查 Esc 键取消
                 if streaming and listener.check_esc_nonblocking():
                     spinner.stop()
                     engine.cancel_turn()
@@ -420,7 +561,7 @@ def run_query(engine: Engine, user_input: str | list, print_mode: bool,
                 if event[0] == "text":
                     if first_text:
                         spinner.stop()
-                        listener.pause()
+                        listener.pause()  # 文本输出时暂停 Esc 监听
                         streaming = True
                         first_text = False
                     if print_mode:
@@ -429,6 +570,7 @@ def run_query(engine: Engine, user_input: str | list, print_mode: bool,
                         console.print(event[1], end="", markup=False)
 
                 elif event[0] == "waiting":
+                    # 模型正在准备工具调用
                     streaming = False
                     listener.resume()
                     spinner.start("Preparing tool call…")
@@ -448,7 +590,7 @@ def run_query(engine: Engine, user_input: str | list, print_mode: bool,
                     if result.is_error:
                         console.print(f"  [red]{result.content[:300]}[/red]")
                     streaming = False
-                    listener.resume()
+                    listener.resume()  # 工具执行完毕，恢复 Esc 监听
                     spinner.start("Thinking…")
                     first_text = True
 
@@ -459,6 +601,7 @@ def run_query(engine: Engine, user_input: str | list, print_mode: bool,
             spinner.stop()
     except (AbortedError, KeyboardInterrupt):
         spinner.stop()
+        # AbortedError 已经取消过了，只需对 KeyboardInterrupt 执行取消
         if not isinstance(sys.exc_info()[1], AbortedError):
             engine.cancel_turn()
         console.print("\n[dim yellow]⏹ Turn cancelled[/dim yellow]")
@@ -474,20 +617,43 @@ def run_query(engine: Engine, user_input: str | list, print_mode: bool,
 
 def _run_dream(engine: Engine, memory_dir: Path,
                permissions: PermissionChecker) -> None:
-    """Run dream consolidation: snapshot messages, submit dream prompt, restore."""
+    """
+    运行 dream 记忆整合任务。
+
+    将当前消息快照保存，提交 dream prompt 让模型整合记忆，
+    完成后恢复原有消息并更新系统提示词。
+
+    Args:
+        engine: 对话引擎实例
+        memory_dir: 记忆存储目录路径
+        permissions: 权限检查器
+
+    Example:
+        >>> _run_dream(engine, Path("~/.cc_mini/memory"), permissions)
+    """
     console.print("[dim]Starting dream consolidation…[/dim]")
+    # 保存当前消息上下文，dream 完成后需要恢复
     saved_messages = list(engine.messages)
     engine.messages = []
     dream_prompt = build_dream_prompt(memory_dir)
     run_query(engine, dream_prompt, print_mode=False, permissions=permissions)
     engine.messages = saved_messages
-    # Rebuild system prompt to pick up updated MEMORY.md
+    # 重建系统提示词以加载更新后的 MEMORY.md
     engine.system_prompt = build_system_prompt(memory_dir=memory_dir)
     record_consolidation(memory_dir)
     console.print("[dim]Dream consolidation complete. Memory index updated.[/dim]")
 
 
 def main() -> None:
+    """
+    cc-mini 程序主入口函数。
+
+    解析命令行参数，初始化引擎、沙箱、记忆系统、权限检查器等组件，
+    然后根据运行模式进入非交互式单次查询或交互式 REPL 循环。
+
+    Example:
+        >>> main()  # 通常由命令行 `cc-mini` 调用
+    """
     parser = argparse.ArgumentParser(prog="cc-mini",
                                      description="Minimal Python Claude Code")
     parser.add_argument("prompt", nargs="?", help="Prompt to send (optional)")
@@ -525,16 +691,16 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
 
-    # Sandbox initialization
+    # 沙箱初始化
     sandbox_config = load_sandbox_config(app_config.config_paths)
     sandbox_mgr = SandboxManager(config=sandbox_config)
 
-    # Memory setup
+    # 记忆系统初始化
     memory_dir = app_config.memory_dir
     ensure_memory_dir(memory_dir)
     session_id = datetime.now().strftime("%Y%m%d-%H%M%S")
 
-    # Skill setup — register bundled + discover project/user skills
+    # 技能系统初始化 — 注册内置技能 + 发现项目/用户技能
     register_bundled_skills()
     cwd = str(Path.cwd())
     discover_skills(cwd)
@@ -544,6 +710,7 @@ def main() -> None:
         set_coordinator_mode(True)
 
     def _build_base_tools() -> list:
+        """构建基础工具列表（不含协调器专用工具）。"""
         return [
             FileReadTool(), GlobTool(), GrepTool(),
             FileEditTool(), FileWriteTool(),
@@ -553,6 +720,15 @@ def main() -> None:
     worker_tool_names = [tool.name for tool in _build_base_tools()]
 
     def _build_system_prompt_for_mode(coordinator_enabled: bool) -> str:
+        """
+        根据当前模式构建系统提示词。
+
+        Args:
+            coordinator_enabled: 是否启用协调器模式
+
+        Returns:
+            完整的系统提示词字符串
+        """
         prompt = build_system_prompt(cwd=cwd, memory_dir=memory_dir)
         if skills_section:
             prompt += "\n\n" + skills_section
@@ -570,6 +746,7 @@ def main() -> None:
     )
 
     def _build_worker_engine() -> Engine:
+        """为后台 worker 构建独立的 Engine 实例（自动审批权限）。"""
         worker_permissions = PermissionChecker(
             auto_approve=True,
             sandbox_manager=sandbox_mgr,
@@ -593,6 +770,15 @@ def main() -> None:
     worker_manager = WorkerManager(build_worker_engine=_build_worker_engine)
 
     def _build_tools_for_mode(coordinator_enabled: bool) -> list:
+        """
+        根据模式构建完整工具列表。
+
+        Args:
+            coordinator_enabled: 是否启用协调器模式（额外添加 Agent 相关工具）
+
+        Returns:
+            工具实例列表
+        """
         tools = _build_base_tools()
         tools.append(AskUserQuestionTool())
         if coordinator_enabled:
@@ -605,7 +791,7 @@ def main() -> None:
 
     coordinator_enabled = is_coordinator_mode()
 
-    # Session & compact services
+    # 会话与上下文压缩服务初始化
     cost_tracker = CostTracker()
     session_store: SessionStore | None = None
     if not args.print:
@@ -635,6 +821,15 @@ def main() -> None:
     )
 
     def _apply_session_mode(session_mode: str | None) -> str | None:
+        """
+        应用会话模式变更，更新工具集和系统提示词。
+
+        Args:
+            session_mode: 目标会话模式字符串
+
+        Returns:
+            模式切换警告信息（如有），否则返回 None
+        """
         warning = match_session_mode(session_mode)
         enabled = is_coordinator_mode()
         engine.set_tools(_build_tools_for_mode(enabled))
@@ -643,15 +838,17 @@ def main() -> None:
             session_store.mode = current_session_mode()
         return warning
 
-    # Handle --resume
+    # 处理 --resume 参数：恢复之前的会话
     if args.resume and session_store is not None:
         sessions = SessionStore.list_sessions(cwd)
         target = None
         try:
+            # 尝试按数字索引查找
             idx = int(args.resume) - 1
             if 0 <= idx < len(sessions):
                 target = sessions[idx]
         except ValueError:
+            # 按会话 ID 前缀模糊匹配
             needle = args.resume.lower()
             for m in sessions:
                 if m.session_id.lower().startswith(needle):
@@ -676,7 +873,7 @@ def main() -> None:
         else:
             console.print(f"[red]Session not found: {args.resume}[/red]")
 
-    # Non-interactive / piped
+    # 非交互式 / 管道模式处理
     if args.print or args.prompt:
         prompt_text = args.prompt or sys.stdin.read()
         run_query(engine, _parse_input(prompt_text), print_mode=args.print, permissions=permissions)
@@ -689,7 +886,7 @@ def main() -> None:
             console.print(f"\n[dim]{cost_tracker.format_cost()}[/dim]")
         return
 
-    # Interactive REPL
+    # 交互式 REPL 模式
     config_note = (
         f"[dim]{app_config.provider}:{app_config.model} · "
         f"max_tokens={app_config.max_tokens}[/dim]"
@@ -703,14 +900,19 @@ def main() -> None:
 
     _file_history = FileHistory(str(_HISTORY_FILE))
 
-    # Track last Ctrl+C time for double-press exit (matches useDoublePress)
+    # 跟踪上次 Ctrl+C 时间，实现双击退出（对应 useDoublePress）
     last_ctrlc_time = 0.0
 
-    # Terminal mode state — shared mutable ref toggled by "!" key binding
+    # 终端模式状态 — 通过 "!" 按键绑定切换的共享可变引用
     _terminal_mode_ref = [False]
 
     def _run_shell(cmd: str) -> None:
-        """Execute a shell command and print output."""
+        """
+        执行 shell 命令并打印输出。
+
+        Args:
+            cmd: 要执行的 shell 命令字符串
+        """
         import subprocess
         console.print(f"[dim]$ {cmd}[/dim]")
         try:
@@ -725,8 +927,8 @@ def main() -> None:
         except Exception as exc:
             console.print(f"[red]Error: {exc}[/red]")
 
-    # Companion animator — drives real-time idle animation in bottom_toolbar
-    # Matches CompanionSprite.tsx tick-based animation system
+    # 伴侣动画器 — 驱动底部工具栏的实时闲置动画
+    # 对应 CompanionSprite.tsx 基于 tick 的动画系统
     animator = None
     try:
         from .buddy.companion import get_companion
@@ -740,10 +942,15 @@ def main() -> None:
         pass
 
     def _set_reaction(text: str, print_to_terminal: bool = False) -> None:
-        """Observer callback — delivers reaction to animator's toolbar bubble.
+        """
+        观察者回调 — 将伴侣反应传递到动画器的工具栏气泡中。
 
-        For normal mode (reacting to Claude): only shows in toolbar bubble.
-        For direct address mode: also prints to terminal scroll history.
+        对于普通模式（回应 Claude 输出）：仅在工具栏气泡中显示。
+        对于直接对话模式：同时打印到终端滚动历史。
+
+        Args:
+            text: 伴侣的反应文本
+            print_to_terminal: 是否同时打印到终端
         """
         if animator:
             animator.set_reaction(text)
@@ -766,6 +973,7 @@ def main() -> None:
                 pass
 
     def _drain_worker_notifications() -> None:
+        """排空 worker 通知队列，将每条通知作为新的查询提交给引擎。"""
         if not is_coordinator_mode():
             return
         while True:
@@ -779,7 +987,7 @@ def main() -> None:
     while True:
         _drain_worker_notifications()
 
-        # Start/restart animator before each prompt (picks up newly hatched companions)
+        # 每次提示前启动/重启动画器（捕获新孵化的伴侣）
         if animator is None:
             try:
                 from .buddy.companion import get_companion
@@ -796,7 +1004,7 @@ def main() -> None:
             if animator:
                 animator.start()
             console.print()
-            _terminal_mode_ref[0] = False  # always start in chat mode
+            _terminal_mode_ref[0] = False  # 每次输入前重置为聊天模式
             user_input = _bordered_prompt(
                 console,
                 history=_file_history,
@@ -807,6 +1015,7 @@ def main() -> None:
             ).strip()
         except KeyboardInterrupt:
             now = time.monotonic()
+            # 双击 Ctrl+C 退出判定（800ms 内）
             if now - last_ctrlc_time <= _DOUBLE_PRESS_TIMEOUT_MS:
                 if animator:
                     animator.stop()
@@ -824,7 +1033,7 @@ def main() -> None:
             if animator:
                 animator.stop()
 
-        # Reset double-press timer on any normal input
+        # 正常输入时重置双击计时器
         last_ctrlc_time = 0.0
 
         if not user_input:
@@ -849,7 +1058,7 @@ def main() -> None:
             _handle_sandbox_command(user_input, sandbox_mgr, console)
             continue
 
-        # Slash commands (session, compact, help, etc.)
+        # 斜杠命令处理（会话、压缩、帮助等）
         cmd = parse_command(user_input)
         if cmd is not None:
             cmd_name, cmd_args = cmd
@@ -865,7 +1074,7 @@ def main() -> None:
                     console,
                     app_config.buddy_model or app_config.model,
                 )
-                # Refresh animator in case companion was just hatched
+                # 刷新动画器以捕获刚孵化的伴侣
                 try:
                     from .buddy.companion import get_companion
                     from .buddy.animator import CompanionAnimator
@@ -896,7 +1105,7 @@ def main() -> None:
             session_store = cmd_ctx.session_store
             continue
 
-        # Auto-compact when approaching token limits
+        # 接近 token 限制时自动压缩上下文
         if should_compact(engine.get_messages(), model=app_config.model,
                           last_input_tokens=cost_tracker.last_input_tokens):
             console.print("[dim]Auto-compacting conversation…[/dim]")
@@ -908,8 +1117,7 @@ def main() -> None:
             except Exception as e:
                 console.print(f"[dim red]Auto-compact failed: {e}[/dim red]")
 
-        # Check if user is talking directly to companion — skip Claude, let
-        # companion reply directly via observer (no awkward "." response)
+        # 检查用户是否在直接和伴侣对话 — 跳过 Claude，让伴侣通过观察者直接回复
         _companion_addressed = False
         try:
             from .buddy.companion import get_companion
@@ -929,6 +1137,7 @@ def main() -> None:
                         model=app_config.buddy_model or app_config.model,
                         user_msg=user_input,
                     )
+                    # 等待伴侣回复，最长 10 秒
                     reply_event.wait(timeout=10)
         except Exception:
             pass
@@ -939,7 +1148,7 @@ def main() -> None:
         run_query(engine, _parse_input(user_input), print_mode=False, permissions=permissions)
         _drain_worker_notifications()
 
-        # Fire companion observer in background after each turn
+        # 每轮对话结束后在后台触发伴侣观察者
         try:
             from .buddy.companion import get_companion
             from .buddy.storage import load_companion_muted
@@ -971,12 +1180,12 @@ def main() -> None:
         except Exception:
             pass  # Non-essential
 
-        # Post-turn: extract <memory> tags
+        # 对话后处理：提取 <memory> 标签中的记忆内容
         text = engine.last_assistant_text()
         for mem in extract_memory_tags(text):
             append_to_daily_log(memory_dir, mem)
 
-        # Auto-dream gate check
+        # 自动 dream 门控检查
         current_sid = session_store.session_id if session_store else session_id
         sessions_path = session_store._dir if session_store else None
         if app_config.auto_dream and should_auto_dream(
@@ -992,7 +1201,7 @@ def main() -> None:
                 release_lock(memory_dir)
     # End of while REPL loop
 
-    # Print cost summary on exit
+    # 退出时打印费用摘要
     if cost_tracker.total_cost_usd > 0:
         console.print(f"\n[dim]{cost_tracker.format_cost()}[/dim]")
 
@@ -1000,15 +1209,24 @@ def main() -> None:
 def _handle_sandbox_command(
     user_input: str, mgr: SandboxManager, con: Console
 ) -> None:
-    """Handle /sandbox REPL command.
+    """
+    处理 /sandbox REPL 命令。
 
-    Corresponds to commands/sandbox-toggle/sandbox-toggle.tsx.
+    对应 commands/sandbox-toggle/sandbox-toggle.tsx。
 
-    Sub-commands:
-    - /sandbox           -- interactive setup
-    - /sandbox status    -- show current status
-    - /sandbox exclude <pattern> -- add excluded command
-    - /sandbox mode <auto-allow|regular|disabled> -- set mode
+    Args:
+        user_input: 用户输入的完整命令字符串
+        mgr: 沙箱管理器实例
+        con: Rich Console 实例
+
+    子命令:
+        /sandbox           -- 交互式设置
+        /sandbox status    -- 显示当前状态
+        /sandbox exclude <pattern> -- 添加排除命令
+        /sandbox mode <auto-allow|regular|disabled> -- 设置模式
+
+    Example:
+        >>> _handle_sandbox_command("/sandbox status", mgr, console)
     """
     parts = user_input.strip().split(maxsplit=2)
     subcmd = parts[1] if len(parts) > 1 else ""
@@ -1029,7 +1247,18 @@ def _handle_sandbox_command(
 
 
 def _show_sandbox_status(mgr: SandboxManager, con: Console) -> None:
-    """Display sandbox status. Corresponds to SandboxConfigTab + SandboxDependenciesTab."""
+    """
+    显示沙箱状态信息。
+
+    对应 SandboxConfigTab + SandboxDependenciesTab。
+
+    Args:
+        mgr: 沙箱管理器实例
+        con: Rich Console 实例
+
+    Example:
+        >>> _show_sandbox_status(sandbox_mgr, console)
+    """
     dep = mgr.check_dependencies()
     mode = (
         "auto-allow"
@@ -1056,7 +1285,19 @@ def _show_sandbox_status(mgr: SandboxManager, con: Console) -> None:
 
 
 def _interactive_sandbox_setup(mgr: SandboxManager, con: Console) -> None:
-    """Interactive three-way mode selection. Corresponds to SandboxModeTab Select."""
+    """
+    交互式沙箱模式选择。
+
+    提供三种模式供用户选择：auto-allow、regular、disabled。
+    对应 SandboxModeTab Select。
+
+    Args:
+        mgr: 沙箱管理器实例
+        con: Rich Console 实例
+
+    Example:
+        >>> _interactive_sandbox_setup(sandbox_mgr, console)
+    """
     dep = mgr.check_dependencies()
     if dep.errors:
         con.print("[bold red]Cannot enable sandbox:[/bold red]")

@@ -2,6 +2,13 @@
 
 16 green (common), 8 purple (precious), 4 red (rare), 2 gold (legendary).
 Draw costs 5 tickets; duplicates refund tickets.
+
+本模块定义了游戏中全部 32 枚可收集徽章，并实现了扭蛋（gacha）抽卡系统：
+- 16 枚绿色普通徽章：基础被动效果
+- 8 枚紫色珍贵徽章：中等被动效果
+- 4 枚红色稀有徽章：强力被动效果
+- 2 枚金色传说徽章：极强被动效果
+抽卡消耗 5 张抽奖券，抽到重复徽章会退还对应等级的券。
 """
 from __future__ import annotations
 
@@ -23,9 +30,28 @@ if TYPE_CHECKING:
 # 32 硬编码徽章
 # ---------------------------------------------------------------------------
 
+# 全局徽章注册表，badge_id -> Badge
 ALL_BADGES: dict[str, Badge] = {}
 
 def _b(bid: str, name: str, desc: str, tier: str, effect: str) -> Badge:
+    """
+    注册一枚徽章到全局注册表中。
+
+    Args:
+        bid: 徽章唯一 ID（如 "green_01"）
+        name: 徽章显示名称
+        desc: 徽章描述
+        tier: 等级（green/purple/red/gold）
+        effect: 被动效果描述
+
+    Returns:
+        创建并注册的 Badge 实例
+
+    Example:
+        >>> badge = _b("green_01", "新芽之证", "初次探索的纪念", "green", "HP+5")
+        >>> badge.badge_id
+        'green_01'
+    """
     badge = Badge(badge_id=bid, name=name, description=desc, tier=tier, effect=effect)
     ALL_BADGES[bid] = badge
     return badge
@@ -72,6 +98,7 @@ _b("gold_02", "命运编织者",   "改写命运的传说存在",       "gold", 
 # Badge pools by tier
 # ---------------------------------------------------------------------------
 
+# 按等级分组的徽章 ID 池，用于抽卡时按等级随机选取
 BADGES_BY_TIER: dict[str, list[str]] = {tier: [] for tier in BADGE_TIERS}
 for _bid, _badge in ALL_BADGES.items():
     BADGES_BY_TIER[_badge.tier].append(_bid)
@@ -82,35 +109,69 @@ for _bid, _badge in ALL_BADGES.items():
 # ---------------------------------------------------------------------------
 
 def _adjusted_draw_probs(lck: int) -> dict[str, float]:
-    """Adjust draw probabilities based on LCK stat."""
+    """
+    根据玩家 LCK（幸运值）属性调整各等级徽章的抽取概率。
+
+    LCK 越高，紫色和金色徽章的概率越高（同时降低绿色概率）。
+
+    Args:
+        lck: 玩家当前的 LCK 属性值
+
+    Returns:
+        调整后的概率字典 {等级: 概率}
+
+    Example:
+        >>> _adjusted_draw_probs(50)
+        {'green': 0.48, 'purple': 0.35, 'red': 0.10, 'gold': 0.07}
+    """
     probs = dict(DRAW_PROBABILITY)
     bonus_purple = 0.0
     bonus_gold = 0.0
+    # LCK 超过 20 时，紫色和金色概率提升
     if lck > 20:
         bonus_purple += 0.05
         bonus_gold += 0.01
+    # LCK 超过 40 时，额外提升
     if lck > 40:
         bonus_purple += 0.05
         bonus_gold += 0.01
     probs["purple"] += bonus_purple
     probs["gold"] += bonus_gold
+    # 从绿色概率中扣除增加的部分，但设置下限
     probs["green"] -= (bonus_purple + bonus_gold)
-    probs["green"] = max(probs["green"], 0.10)  # floor
+    probs["green"] = max(probs["green"], 0.10)  # floor（绿色概率下限 10%）
     return probs
 
 
 def draw_badge(session: GameSession) -> tuple[Badge | None, bool, int]:
-    """Perform a gacha draw.
-
-    Returns (badge, is_new, refund_tickets).
-    Returns (None, False, 0) if not enough tickets.
     """
+    执行一次扭蛋抽卡。
+
+    消耗 5 张抽奖券进行一次抽卡，根据 LCK 调整后的概率决定等级，
+    然后从该等级池中随机选取一枚徽章。若为重复则退还对应数量的券。
+
+    Args:
+        session: 当前游戏会话
+
+    Returns:
+        元组 (badge, is_new, refund_tickets)：
+        - badge: 抽到的徽章，券不足时为 None
+        - is_new: 是否为新徽章
+        - refund_tickets: 重复时退还的券数
+
+    Example:
+        >>> badge, is_new, refund = draw_badge(session)
+        >>> if badge and is_new:
+        ...     print(f"获得新徽章: {badge.name}")
+    """
+    # 检查抽奖券是否足够
     if session.tickets < TICKET_COST:
         return None, False, 0
 
+    # 扣除抽奖券
     session.tickets -= TICKET_COST
 
-    # Roll tier
+    # Roll tier（投掷等级骰子）
     probs = _adjusted_draw_probs(session.stats.get("LCK", 10))
     roll = random.random()
     cumulative = 0.0
@@ -121,23 +182,37 @@ def draw_badge(session: GameSession) -> tuple[Badge | None, bool, int]:
             chosen_tier = tier
             break
 
-    # Pick random badge from tier
+    # 从选中等级的池中随机选取一枚徽章
     pool = BADGES_BY_TIER[chosen_tier]
     badge_id = random.choice(pool)
     badge = ALL_BADGES[badge_id]
 
-    # Check duplicate
+    # Check duplicate（检查是否已拥有）
     owned_ids = {b.badge_id for b in session.badges}
     if badge_id in owned_ids:
+        # 重复徽章，退还对应数量的券
         refund = DUPLICATE_REFUND.get(chosen_tier, 0)
         session.tickets += refund
         return badge, False, refund
 
-    # New badge
+    # New badge（新徽章，加入收藏）
     session.badges.append(badge)
     return badge, True, 0
 
 
 def badge_progress(session: GameSession) -> tuple[int, int]:
-    """Return (owned, total) badge counts."""
+    """
+    获取当前徽章收集进度。
+
+    Args:
+        session: 当前游戏会话
+
+    Returns:
+        元组 (owned, total)：已拥有数量和总数
+
+    Example:
+        >>> owned, total = badge_progress(session)
+        >>> print(f"徽章进度: {owned}/{total}")
+        '徽章进度: 5/32'
+    """
     return len(session.badges), len(ALL_BADGES)
