@@ -24,6 +24,5 @@ env/
 .env.local
 
 plan.md
-CLAUDE.md
 
 .cc-mini.toml

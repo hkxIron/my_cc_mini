@@ -206,3 +206,43 @@ pytest tests/test_tools.py # 执行某个单测
 原项目地址：
 https://github.com/e10nMa2k/cc-mini
 
+
+它不是真正的二进制文件，而是一个由 pip 自动生成的 Python 脚本包装器（shim）。
+
+原因在 pyproject.toml 中的这段配置：
+
+
+[project.scripts]
+cc-mini = "core.main:main"
+pip install -e . 时，pip 看到 [project.scripts] 就会在环境的 bin/ 目录下生成一个可执行脚本。它的内容就是你看到的：
+
+二进制"~/miniforge3/envs/py311/bin/cc-mini"的内容如下,是一个shebang行和一个 Python 脚本，用于启动项目。
+
+#!$HOME/miniforge3/envs/py311/bin/python3.11
+from core.main import main
+sys.exit(main())
+
+本质上只是一个带 shebang 的 Python 启动脚本，让你可以直接在终端输入 cc-mini 来运行项目，而不用每次都写 python -m core.main。
+
+因为是 -e（editable）安装，实际代码仍然指向你的源码目录 {project_dir}/src/core/，修改源码后无需重新安装即可生效。
+
+
+整个链路是这样的：
+
+pyproject.toml 中配置了：
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/core"]
+这告诉构建工具：包的源码在 src/core 目录下，包名为 core。
+
+pip install -e . 时，hatch 在 site-packages 中生成了一个 .pth 文件：
+
+$HOME/miniforge3/envs/py311/lib/python3.11/site-packages/_editable_impl_cc_mini.pth
+内容是：
+
+$HOME/data/work/open/cc-mini/src
+Python 启动时会自动读取 site-packages 中所有 .pth 文件，把里面的路径加入 sys.path。
+
+所以当执行 from core.main import main 时，Python 在 sys.path 中找到 $HOME/data/work/open/cc-mini/src，然后定位到 $HOME/data/work/open/cc-mini/src/core/main.py。
+
+简而言之：.pth 文件把你的 src/ 目录注册到了 Python 的搜索路径中，所以 core 包可以被直接 import。
