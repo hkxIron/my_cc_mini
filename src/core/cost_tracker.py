@@ -194,6 +194,7 @@ class CostTracker:
         self._total_api_duration_s: float = 0.0
         self._model_usage: dict[str, ModelUsage] = {}
         self._wall_start: float = time.monotonic()  # 会话开始时间戳
+        # 代码变更行数统计（仅 Edit/Write 工具调用时更新）
         self._lines_added: int = 0
         self._lines_removed: int = 0
         self._last_input_tokens: int = 0

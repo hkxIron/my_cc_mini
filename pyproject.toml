@@ -1,28 +1,51 @@
+# 构建系统配置，声明使用 hatchling 作为构建后端
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["hatchling"]  # 构建时依赖 hatchling 包
+build-backend = "hatchling.build"  # 指定 PEP 517 构建后端入口
 
+# 项目元数据
 [project]
-name = "cc-mini"
-version = "0.1.0"
-requires-python = ">=3.11"
-dependencies = [
-    "anthropic>=0.40.0",
-    "openai>=1.0.0",
-    "prompt_toolkit>=3.0.0",
-    "rich>=13.0.0",
-    "python-dotenv>=1.0.0",
+name = "cc-mini"  # 包名称，用于 pip install 和分发
+version = "0.1.0"  # 语义化版本号
+requires-python = ">=3.11"  # 最低 Python 版本要求
+dependencies = [  # 运行时必需依赖
+    "anthropic>=0.40.0",  # Anthropic Claude API SDK
+    "openai>=1.0.0",  # OpenAI 兼容接口 SDK
+    "prompt_toolkit>=3.0.0",  # 交互式命令行 REPL 输入框架
+    "rich>=13.0.0",  # 终端富文本渲染（语法高亮、表格等）
+    "python-dotenv>=1.0.0",  # 从 .env 文件加载环境变量
 ]
 
+# 可选依赖组，通过 pip install -e ".[dev]" 安装
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]  # 开发/测试依赖
 
+# CLI 入口点，安装后可直接在终端执行 cc-mini 命令
 [project.scripts]
-cc-mini = "core.main:main"
+cc-mini = "core.main:main"  # 映射到 src/core/main.py 的 main() 函数
 
+# Hatch 构建 wheel 包时的配置
 [tool.hatch.build.targets.wheel]
-packages = ["src/core"]
+packages = ["src/core"]  # 指定打包目录，只包含 src/core
 
+# pytest 测试框架配置
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src"]
+testpaths = ["tests"]  # 测试文件搜索目录
+pythonpath = ["src"]  # 将 src 加入 Python 路径，使 import core.xxx 生效
+
+#Hatchling 是 Python 包的构建后端（build backend），属于 Hatch 项目管理工具的一部分。
+#什么是构建后端：
+#Python 打包遵循 PEP 517 标准，将构建过程分为两层：
+
+#前端（如 pip、build）— 负责调用构建流程
+#后端（如 hatchling、setuptools、flit）— 负责实际生成 .whl / .tar.gz 分发包
+#当你执行 pip install -e . 时，pip 读取 pyproject.toml 中的 build-backend，然后调用 hatchling 来完成打包安装。
+
+#常见构建后端对比：
+
+#后端	特点
+#setuptools	老牌标准，功能全但配置繁琐
+#hatchling	轻量快速，零配置约定优于配置
+#flit	极简，适合纯 Python 库
+#poetry-core	Poetry 生态专用
+#为什么本项目选 hatchling： 配置简洁（不需要 setup.py / setup.cfg），构建速度快，通过 packages = ["src/core"] 一行就能指定源码布局。

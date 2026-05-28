@@ -93,8 +93,8 @@ def parse_command(text: str) -> tuple[str, str] | None:
     text = text.strip()
     if not text.startswith("/"):
         return None
-    parts = text.split(None, 1)
-    name = parts[0][1:].lower()  # 去掉开头的 /，并转小写
+    parts = text.split(None, 1) # 默认为空格分割成两部分，第一部分是命令名，第二部分是参数字符串
+    name = parts[0][1:].lower()  # 去掉开头的 /，并转小写, name为命令名，args为参数
     args = parts[1] if len(parts) > 1 else ""
     return name, args
 
@@ -154,6 +154,7 @@ def _cmd_compact(ctx: CommandContext, args: str) -> None:
     new_msgs, summary = ctx.compact_service.compact(
         messages, ctx.engine.get_system_prompt(), custom_instructions=args,
     )
+    # 更新message列表
     ctx.engine.set_messages(new_msgs)
 
     # 如果有会话存储，将压缩后的状态持久化
@@ -425,6 +426,8 @@ def _cmd_dream(ctx: CommandContext, args: str) -> None:
     if ctx.run_dream is None or not callable(ctx.run_dream):
         ctx.console.print("[dim]Dream not available.[/dim]")
         return
+    # ctx.run_dream() 实际调用的是 main.py:1106 注入的 lambda：
+    # run_dream=lambda: _run_dream(engine, memory_dir, permissions)
     ctx.run_dream()
 
 

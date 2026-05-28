@@ -56,6 +56,24 @@ def is_coordinator_mode() -> bool:
         >>> os.environ["CC_MINI_COORDINATOR"] = "1"
         >>> is_coordinator_mode()
         True
+    
+    协调者模式是一种多代理并行架构：
+    ┌─────────────────────────────────┐
+    │  Coordinator（协调者）           │  ← 主进程，负责拆解任务、分派、汇总
+    │                                 │
+    │  ┌─────────┐  ┌─────────┐      │
+    │  │ Worker1 │  │ Worker2 │ ...  │  ← 后台线程，各自独立跑 agent 循环
+    │  └─────────┘  └─────────┘      │
+    └─────────────────────────────────┘
+    普通模式：一个 LLM 顺序执行所有任务（一次只做一件事）
+
+    协调者模式（cc-mini --coordinator）：
+
+    协调者：接收用户请求，拆分成子任务，分派给多个 worker
+    Worker：每个 worker 是独立的 engine 实例，在后台线程中并行执行子任务
+    协调者额外拥有 Agent（生成 worker）、SendMessage（给 worker 发消息）、TaskStop（停止 worker）等工具
+    Worker 完成后通过通知队列汇报结果，协调者汇总后回复用户
+    适用场景：需要同时做多件独立事情时（比如同时搜索多个文件、并行修改多个模块），比顺序执行快得多。
     """
     return _is_env_truthy(os.getenv(COORDINATOR_ENV_VAR))
 

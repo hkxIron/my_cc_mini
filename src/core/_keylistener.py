@@ -38,6 +38,13 @@ class EscListener:
     活动期间终端处于 cbreak 模式。调用 ``pause()`` 暂停监听
     （用于权限提示等交互输入），调用 ``resume()`` 恢复监听。
 
+    cbreak 模式是终端的一种输入模式，介于"正常模式"和"raw 模式"之间：
+    模式	行为
+    正常模式（canonical）	用户按回车后才把整行输入交给程序
+    cbreak 模式	每按一个键立即交给程序，但 Ctrl+C 等信号键仍然有效
+    raw 模式	每个键立即交给程序，Ctrl+C 也不例外（程序必须自己处理）
+    在这个键盘监听器的场景下用 cbreak 是因为：需要逐键响应（比如按 Esc 立即取消），同时又保留 Ctrl+C 能正常中断程序的安全机制。
+
     Args:
         on_cancel: ESC 被按下时调用的回调函数
 
@@ -88,7 +95,7 @@ class EscListener:
         # (字符立即可用，Ctrl+C 仍然触发 KeyboardInterrupt)
         self._old_settings = termios.tcgetattr(self._fd)
         tty.setcbreak(self._fd)
-        self._thread = threading.Thread(target=self._listen, daemon=True)
+        self._thread = threading.Thread(target=self._listen_function, daemon=True)
         self._thread.start()
         return self
 
@@ -154,7 +161,7 @@ class EscListener:
             if b == b'\x1b':
                 # 判断是单独 ESC 还是转义序列
                 if self._has_data(0.05):
-                    self._drain()  # 转义序列，清空并忽略
+                    self._clear_unread_data()  # 转义序列，清空并忽略
                     continue
                 # 真正的 ESC 按键
                 self.pressed = True
@@ -192,19 +199,28 @@ class EscListener:
         """
         return bool(select.select([self._fd], [], [], timeout)[0])
 
-    def _drain(self):
+    def _clear_unread_data(self):
         """清空文件描述符中所有立即可用的字节。
+
+        这应该是在暂停或停止监听前，把终端缓冲区里残留的未读按键数据丢弃掉，避免恢复正常模式后这些"脏数据"突然被 shell 或程序读到产生异常行为。
+        os.read(self._fd, 64) 读出来但不使用，纯粹是丢弃。
+
+        为什么是 64 字节：
+
+        一次普通按键是 1 字节，一个特殊键（如方向键）的转义序列最多 6-8 字节
+        64 字节足够一次性清掉若干残留按键，又不会阻塞太久
+        不需要精确，只要比单次按键大就行，配合外层 while self._has_data(0.01) 循环，多轮读取直到缓冲区为空
 
         Returns:
             None
 
         Example:
-            >>> listener._drain()  # 清空转义序列后续字节
+            >>> listener._clear_unread_data()  # 清空转义序列后续字节
         """
         while self._has_data(0.01):
             os.read(self._fd, 64)
 
-    def _listen(self):
+    def _listen_function(self):
         """后台监听线程的主循环。
 
         持续检查 stdin 是否有数据，检测到 ESC 按键时
@@ -235,7 +251,7 @@ class EscListener:
                 # 转义序列以 \x1b 开头但后面紧跟更多字节
                 if self._has_data(0.05):
                     # 转义序列 — 清空后续字节并忽略
-                    self._drain()
+                    self._clear_unread_data()
                     continue
                 # 没有后续字节 → 真正的 ESC 按键
                 self.pressed = True

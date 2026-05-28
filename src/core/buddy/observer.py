@@ -20,6 +20,8 @@ from __future__ import annotations
 import threading
 from typing import Callable
 
+from core.llm import LLMMessage
+
 from ..llm import LLMClient
 from .types import Companion
 
@@ -224,7 +226,7 @@ def fire_companion_observer(
                 # 直接对话模式：使用对话历史实现多轮交互
                 _companion_chat.add_user(user_msg)
 
-                response = client.create_message(
+                response: LLMMessage = client.create_message(
                     model=model,
                     max_tokens=80,
                     system=(

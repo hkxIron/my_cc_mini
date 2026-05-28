@@ -1,4 +1,4 @@
-"""技能系统 — 加载、注册和执行基于 SKILL.md 的技能。
+"""技能系统 — 加载、注册和执行基于(非内置技能) SKILL.md 的技能。
 
 本模块实现了可复用的提示词技能（Skill）系统，每个技能是一个带 YAML
 frontmatter 的 Markdown 文件，定义了可复用的提示词模板。
@@ -118,7 +118,7 @@ class Skill:
 # ---------------------------------------------------------------------------
 
 # 匹配 YAML frontmatter 块的正则表达式（--- 包裹的内容）
-_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL) # ?为非贪婪匹配，最小匹配第一个 --- 包裹的内容
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -141,7 +141,7 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     if not m:
         return {}, text
 
-    raw = m.group(1)
+    raw = m.group(1) # yaml头
     body = text[m.end():]
     meta: dict[str, Any] = {}
 
@@ -272,7 +272,7 @@ def list_skills(user_invocable_only: bool = True) -> list[Skill]:
     skills = list(_REGISTRY.values())
     if user_invocable_only:
         skills = [s for s in skills if s.user_invocable]
-    # 内置技能排在前面，同来源按名称排序
+    # 内置技能bundled排在前面，同来源按名称排序
     return sorted(skills, key=lambda s: (s.source != "bundled", s.name))
 
 
@@ -320,9 +320,9 @@ def load_skills_from_dir(skills_dir: Path, source: str = "project") -> list[Skil
     Example:
         >>> skills = load_skills_from_dir(Path(".cc-mini/skills"), source="project")
     """
-    loaded: list[Skill] = []
+    loaded_skills: list[Skill] = []
     if not skills_dir.is_dir():
-        return loaded
+        return loaded_skills
 
     for entry in sorted(skills_dir.iterdir()):
         skill = None
@@ -364,9 +364,9 @@ def load_skills_from_dir(skills_dir: Path, source: str = "project") -> list[Skil
         # 只注册有提示词内容的技能
         if skill and skill._prompt_text:
             register_skill(skill)
-            loaded.append(skill)
+            loaded_skills.append(skill)
 
-    return loaded
+    return loaded_skills
 
 
 def discover_skills(cwd: str | None = None) -> list[Skill]:
@@ -416,9 +416,12 @@ def build_skills_prompt_section() -> str:
     Example:
         >>> section = build_skills_prompt_section()
         >>> "Available Skills" in section
-        True
+        - kibana: Search and visualize data in Kibana
+        - kubectl: Run kubectl commands
+        - git: Run git commands
+        - docker: Run docker commands
     """
-    skills = list_skills(user_invocable_only=False)
+    skills: list[Skill] = list_skills(user_invocable_only=False)
     if not skills:
         return ""
 

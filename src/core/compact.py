@@ -164,9 +164,9 @@ def _text_of(content: Any) -> str:
                 parts.append(block.get("text", ""))
                 parts.append(block.get("content", "") if isinstance(block.get("content"), str) else "")
                 parts.append(str(block.get("input", "")))
-            elif hasattr(block, "text"):
+            elif hasattr(block, "text"): # 处理带 text 属性的对象
                 parts.append(getattr(block, "text", ""))
-            elif hasattr(block, "input"):
+            elif hasattr(block, "input"): # 处理带 input 属性的对象（如 tool_use）
                 parts.append(str(getattr(block, "input", "")))
         return " ".join(parts)
     return str(content) if content else ""
@@ -263,10 +263,9 @@ def _split_recent(messages: list[dict]) -> tuple[list[dict], list[dict]]:
     if keep_start > 0:
         msg = messages[keep_start]
         content = msg.get("content", "")
-        if (msg.get("role") == "user"
-                and isinstance(content, list)
-                and all(isinstance(b, dict) and b.get("type") == "tool_result"
-                        for b in content)):
+        if ( msg.get("role") == "user" and isinstance(content, list)
+                and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+            ):
             keep_start -= 1
 
     history = messages[:keep_start]
@@ -389,6 +388,7 @@ class CompactService:
                 ),
             },
         ]
+        # 注意：这里最近的消息并不压缩
         new_messages.extend(recent)
 
         return new_messages, summary_text
@@ -488,5 +488,6 @@ def _fix_alternation(messages: list[dict]) -> list[dict]:
                     return [{"type": "text", "text": str(c)}]
                 fixed[-1]["content"] = _as_list(prev_content) + _as_list(cur_content)
         else:
+            # 角色不同，直接添加
             fixed.append(msg)
     return fixed

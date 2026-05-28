@@ -336,8 +336,7 @@ def build_memory_system_section(memory_dir: Path) -> str:
     生成完整的记忆系统使用说明，包括记忆类型分类、保存方式、
     访问时机等。附带当前 MEMORY.md 索引内容。
 
-    对应 Claude Code 的 memdir.ts buildMemoryLines() — 4 类分类法、
-    frontmatter 格式、保存门控和漂移警告。
+    对应 Claude Code 的 memdir.ts buildMemoryLines() — 4 类分类法、frontmatter 格式、保存门控和漂移警告。
 
     Args:
         memory_dir: 记忆系统根目录

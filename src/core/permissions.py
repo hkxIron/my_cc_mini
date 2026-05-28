@@ -14,6 +14,8 @@ import os
 import sys
 import select
 from typing import Literal, TYPE_CHECKING
+
+from core.sandbox.manager import SandboxManager
 from .tools.base import Tool
 
 if TYPE_CHECKING:
@@ -49,7 +51,7 @@ class PermissionChecker:
         self._auto_approve = auto_approve
         self._always_allow: set[str] = set()  # 用户选择"always"后永久放行的工具集合
         self._esc_listener: EscListener | None = None
-        self._sandbox = sandbox_manager
+        self._sandbox: SandboxManager | None = sandbox_manager
 
     def set_esc_listener(self, listener: EscListener | None):
         """设置 ESC 键监听器引用，用于在权限提示时暂停/恢复监听。
@@ -68,7 +70,7 @@ class PermissionChecker:
     def check(self, tool: Tool, inputs: dict) -> PermissionBehavior:
         """检查工具调用是否被允许执行。
 
-        按优先级依次检查：只读工具 > 自动批准 > 永久放行列表 > 沙箱放行 > 用户提示。
+        按优先级依次检查：只读工具 > 自动批准 > 永久放行列表 > 沙箱放行 > 询问用户。
 
         Args:
             tool: 要执行的工具对象
@@ -98,9 +100,9 @@ class PermissionChecker:
         ):
             return "allow"
 
-        return self._prompt_user(tool, inputs)
+        return self._ask_user(tool, inputs)
 
-    def _prompt_user(self, tool: Tool, inputs: dict) -> PermissionBehavior:
+    def _ask_user(self, tool: Tool, inputs: dict) -> PermissionBehavior:
         """向用户显示权限确认提示并等待输入。
 
         在 cbreak 模式下直接读取单个字符，无需按回车。
@@ -134,10 +136,10 @@ class PermissionChecker:
         try:
             while True:
                 # cbreak 模式下：直接读取单字节，无需按回车
-                b = os.read(fd, 1)
+                read_byte = os.read(fd, 1)
 
                 # 检测 ESC 键 — 需要区分单独 ESC 和转义序列（方向键等以 \x1b 开头）
-                if b == b'\x1b':
+                if read_byte == b'\x1b':
                     if select.select([fd], [], [], 0.05)[0]:
                         # 转义序列 — 清空后续字节并忽略
                         while select.select([fd], [], [], 0.01)[0]:
@@ -149,7 +151,7 @@ class PermissionChecker:
                         self._esc_listener.pressed = True
                     return "deny"
 
-                choice = b.decode("utf-8", errors="ignore").lower()
+                choice = read_byte.decode("utf-8", errors="ignore").lower()
                 console.print(choice)  # 回显用户输入的字符
 
                 if choice == 'y':

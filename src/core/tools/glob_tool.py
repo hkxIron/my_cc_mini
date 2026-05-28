@@ -66,4 +66,4 @@ class GlobTool(Tool):
 
         if not matches:
             return ToolResult(content="No files found matching the pattern.")
-        return ToolResult(content="\n".join(matches))
+        return ToolResult(content="\n".join(matches)) # 注意：这里为了简化，用换行符分隔路径列表，openclaw里一般用\0分隔以支持路径中包含换行符的情况，但这里为了可读性用\n分隔了。

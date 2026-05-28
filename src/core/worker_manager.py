@@ -20,7 +20,7 @@ from queue import Empty, Queue
 from typing import Callable
 from xml.sax.saxutils import escape
 
-from .engine import AbortedError
+from .engine import AbortedError, Engine
 
 
 @dataclass
@@ -60,7 +60,7 @@ class WorkerTask:
     """
     task_id: str
     description: str
-    engine: object
+    engine: Engine # 大模型引擎实例，负责执行任务
     status: str = "idle"
     summary: str = ""
     result: str = ""
@@ -84,10 +84,10 @@ class WorkerManager:
 
     def __init__(self, build_worker_engine: Callable[[], object]):
         """初始化工作者管理器。"""
-        self._build_worker_engine = build_worker_engine
+        self._build_worker_engine_fn: Callable[[], object] = build_worker_engine
         self._tasks: dict[str, WorkerTask] = {}  # task_id -> WorkerTask 映射
-        self._lock = threading.Lock()  # 保护 _tasks 字典的线程锁
-        self._notifications: Queue[str] = Queue()  # 完成通知队列
+        self._task_lock = threading.Lock()  # 保护 _tasks 字典的线程锁
+        self._notifications_queue: Queue[str] = Queue()  # 完成通知队列
 
     def spawn(
         self,
@@ -122,11 +122,13 @@ class WorkerManager:
         task = WorkerTask(
             task_id=f"agent-{uuid.uuid4().hex[:8]}",
             description=description.strip() or "Worker task",
-            engine=self._build_worker_engine(),
+            engine=self._build_worker_engine_fn(),
         )
-        with self._lock:
+        with self._task_lock:
             self._tasks[task.task_id] = task
+
         self._start(task, prompt)
+
         return {
             "task_id": task.task_id,
             "status": "started",
@@ -152,7 +154,7 @@ class WorkerManager:
             >>> manager.continue_task(task_id="agent-abc", message="继续分析第二个文件")
         """
         task = self._get_task(task_id)
-        if self._is_running(task):
+        if self._task_is_running(task):
             raise ValueError("Task is still running. Wait for it to finish before continuing it.")
         self._start(task, message)
         return {
@@ -177,7 +179,7 @@ class WorkerManager:
             {"task_id": "agent-abc", "status": "stopping", ...}
         """
         task = self._get_task(task_id)
-        if not self._is_running(task):
+        if not self._task_is_running(task):
             return {
                 "task_id": task.task_id,
                 "status": task.status or "idle",
@@ -196,7 +198,7 @@ class WorkerManager:
     def drain_notifications(self) -> list[str]:
         """清空并返回所有待处理的工作者完成通知。
 
-        非阻塞地从通知队列中取出所有可用通知。
+        非阻塞地从通知队列中取出所有可用通知, 在main.py._drain_worker_notifications()函数中消费。
 
         Returns:
             通知 XML 字符串列表
@@ -209,7 +211,7 @@ class WorkerManager:
         drained: list[str] = []
         while True:
             try:
-                drained.append(self._notifications.get_nowait())
+                drained.append(self._notifications_queue.get_nowait())
             except Empty:
                 return drained
 
@@ -223,8 +225,8 @@ class WorkerManager:
             >>> manager.has_running_tasks()
             False
         """
-        with self._lock:
-            return any(self._is_running(task) for task in self._tasks.values())
+        with self._task_lock:
+            return any(self._task_is_running(task) for task in self._tasks.values())
 
     def _get_task(self, task_id: str) -> WorkerTask:
         """按 ID 获取工作者任务，不存在则抛出异常。
@@ -241,14 +243,14 @@ class WorkerManager:
         Example:
             >>> task = manager._get_task("agent-abc")
         """
-        with self._lock:
+        with self._task_lock:
             task = self._tasks.get(task_id)
         if task is None:
             raise ValueError(f"Unknown task id: {task_id}")
         return task
 
     @staticmethod
-    def _is_running(task: WorkerTask) -> bool:
+    def _task_is_running(task: WorkerTask) -> bool:
         """判断任务是否正在运行（线程存活）。
 
         Args:
@@ -311,13 +313,26 @@ class WorkerManager:
         total_tokens = 0
         tool_uses = 0
         try:
+            """
             for event in task.engine.submit(prompt):
-                kind = event[0]
-                if kind == "text":
+                ...
+            这里调用了Engine.submit() 方法。它启动了一个完整的 agent 循环（调用 LLM → 执行工具 → 回传结果 → 继续循环），以流式事件生成器的形式返回结果。
+
+            _run_task 本身只是消费这个生成器的事件流：
+                "text" → 收集文本输出
+                "tool_call" → 计数工具调用次数
+                "usage" → 累计 token 消耗
+                "error" → 收集错误信息
+
+            所以真正的"执行"发生在 Engine.submit() 内部（定义在 engine.py），那里是 LLM 调用 + 工具执行的 agentic 循环。_run_task 只是在后台线程中驱动这个循环并汇总结果
+            """
+            for event in task.engine.submit(prompt):
+                event_kind = event[0]
+                if event_kind == "text":
                     parts.append(event[1])
-                elif kind == "tool_call":
+                elif event_kind == "tool_call":
                     tool_uses += 1
-                elif kind == "usage":
+                elif event_kind == "usage":
                     # 累计所有类型的 token 消耗
                     usage = event[1]
                     total_tokens += (
@@ -326,7 +341,7 @@ class WorkerManager:
                         + int(getattr(usage, "cache_read_input_tokens", 0) or 0)
                         + int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
                     )
-                elif kind == "error":
+                elif event_kind == "error":
                     parts.append(event[1])
             status = "completed"
             summary = f'Agent "{task.description}" completed'
@@ -343,14 +358,14 @@ class WorkerManager:
         # 更新任务最终状态
         task.status = status
         task.summary = summary
-        task.result = "".join(parts).strip()
+        task.result = "".join(parts).strip() # 如果是text, 直接显示出来
         task.usage = WorkerUsage(
             total_tokens=total_tokens,
             tool_uses=tool_uses,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
-        # 将完成通知放入队列供协调者消费
-        self._notifications.put(self._render_notification(task))
+        # 后台worker将完成通知放入队列供协调者消费
+        self._notifications_queue.put(self._render_notification(task))
 
     def _render_notification(self, task: WorkerTask) -> str:
         """将任务完成信息渲染为 XML 格式的通知字符串。
@@ -375,8 +390,10 @@ class WorkerManager:
             f"<status>{escape(task.status)}</status>",
             f"<summary>{escape(task.summary)}</summary>",
         ]
+
         if task.result:
             parts.append(f"<result>{escape(task.result)}</result>")
+
         parts.extend(
             [
                 "<usage>",

@@ -19,6 +19,10 @@
 from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any, Iterator
+
+from core.cost_tracker import CostTracker
+from core.llm import LLMMessage
+from core.session import SessionStore
 from .config import DEFAULT_MODEL, default_max_tokens_for_model, resolve_model
 from .llm import LLMClient
 from .tools.base import Tool, ToolResult
@@ -123,9 +127,9 @@ def _normalize_json_value(value: Any) -> Any:
     # 基本类型直接返回
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
-    if isinstance(value, dict):
+    if isinstance(value, dict): # 序列化dict
         return {str(k): _normalize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple)): # 序列化list/tuple
         return [_normalize_json_value(item) for item in value]
     # 尝试 Pydantic v2 的 model_dump
     if hasattr(value, "model_dump"):
@@ -133,11 +137,11 @@ def _normalize_json_value(value: Any) -> Any:
     # 尝试 Pydantic v1 的 dict
     if hasattr(value, "dict"):
         return _normalize_json_value(value.dict())
-    # 尝试从 __dict__ 中提取非私有、非可调用属性
+    # 尝试从 __dict__ 中提取非私有、非可调用的属性
     if hasattr(value, "__dict__"):
         data = {
             key: val for key, val in vars(value).items()
-            if not key.startswith("_") and not callable(val)
+                if not key.startswith("_") and not callable(val)
         }
         if data:
             return _normalize_json_value(data)
@@ -240,16 +244,16 @@ class Engine:
             base_url=base_url,
         )
         # 将工具列表转为 name -> tool 的字典，方便按名查找
-        self._tools = {t.name: t for t in tools}
-        self._system_prompt = system_prompt
-        self._permissions = permission_checker
+        self._tool_dict = {t.name: t for t in tools}
+        self._system_prompt: str = system_prompt
+        self._permissions: PermissionChecker = permission_checker
         self._messages: list[dict] = []
         self._aborted = False
         # 记录当前回合开始时消息列表的长度，用于取消回合时回滚
         self._turn_start_len: int | None = None
         self._active_stream = None  # reference to current HTTP stream
-        self._session_store = session_store
-        self._cost_tracker = cost_tracker
+        self._session_store: SessionStore | None = session_store
+        self._cost_tracker: CostTracker | None = cost_tracker
 
     # -- message accessors (for compact / resume / commands) ----------------
 
@@ -319,7 +323,7 @@ class Engine:
         Example:
             >>> engine.set_tools([new_tool1, new_tool2])
         """
-        self._tools = {t.name: t for t in tools}
+        self._tool_dict: dict[str, Tool] = {t.name: t for t in tools}
 
     def get_model(self) -> str:
         """
@@ -462,7 +466,7 @@ class Engine:
 
             # 将工具结果添加回对话
             self._messages.append({
-                "role": "user",
+                "role": "tool_result",
                 "content": tool_results
             })
             # 继续循环，让 LLM 处理工具结果
@@ -480,6 +484,7 @@ class Engine:
             "role": "user",
             "content": _normalize_message_content(user_input),
         })
+        # store the user message
         self._persist(self._messages[-1])
 
         try:
@@ -491,26 +496,22 @@ class Engine:
                 tool_uses = []
 
                 # API call with retry
-                final = None
+                final_full_msg = None
                 for attempt in range(_MAX_RETRIES):
                     try:
                         _api_t0 = time.monotonic()
-                        with self._client.stream_messages(
-                            model=self._model,
-                            max_tokens=self._max_tokens,
-                            system=self._system_prompt,
-                            tools=[t.to_api_schema() for t in self._tools.values()],
-                            messages=self._messages,
-                            effort=self._effort,
-                        ) as stream:
+                        with self._client.stream_messages( model=self._model, max_tokens=self._max_tokens,
+                            system=self._system_prompt, tools=[t.to_api_schema() for t in self._tool_dict.values()],
+                            messages=self._messages, effort=self._effort,) as stream:
                             self._active_stream = stream
                             got_text = False
-                            # 逐块读取流式文本
+
+                            # 逐块读取流式文本,并返回给调用者展示
                             for text in stream.text_stream:
                                 if self._aborted:
                                     raise AbortedError()
                                 got_text = True
-                                yield ("text", text)
+                                yield ("text", text) # 流式响应, 给调用者展示
 
                             if self._aborted:
                                 raise AbortedError()
@@ -520,21 +521,26 @@ class Engine:
                                 yield ("waiting",)
 
                             # 获取完整的最终响应消息
-                            final = stream.get_final_message()
-                            _api_elapsed = time.monotonic() - _api_t0
+                            final_full_msg: LLMMessage = stream.get_final_message()
+                            _api_elapsed: float = time.monotonic() - _api_t0
+
                             # Track token usage / cost, 成本追踪
-                            if final.usage and self._cost_tracker:
-                                self._cost_tracker.add_usage(self._model, {
-                                    "input_tokens": getattr(final.usage, "input_tokens", 0) or 0,
-                                    "output_tokens": getattr(final.usage, "output_tokens", 0) or 0,
-                                    "cache_read_input_tokens": getattr(final.usage, "cache_read_input_tokens", 0) or 0,
-                                    "cache_creation_input_tokens": getattr(final.usage, "cache_creation_input_tokens", 0) or 0,
-                                }, api_duration_s=_api_elapsed)
-                                yield ("usage", final.usage)
+                            if final_full_msg.usage and self._cost_tracker:
+                                self._cost_tracker.add_usage(model=self._model,
+                                                             usage={
+                                                                "input_tokens": getattr(final_full_msg.usage, "input_tokens", 0) or 0,
+                                                                "output_tokens": getattr(final_full_msg.usage, "output_tokens", 0) or 0,
+                                                                "cache_read_input_tokens": getattr(final_full_msg.usage, "cache_read_input_tokens", 0) or 0,
+                                                                "cache_creation_input_tokens": getattr(final_full_msg.usage, "cache_creation_input_tokens", 0) or 0,
+                                                             }, 
+                                                             api_duration_s=_api_elapsed)
+                                yield ("usage", final_full_msg.usage)
+
                             # 从响应中提取所有工具调用块
-                            for block in final.content:
-                                if _block_type(block) == "tool_use":
+                            for block in final_full_msg.content:
+                                if _get_block_type(block) == "tool_use":
                                     tool_uses.append(block)
+                            # --------------
                         break  # success, exit retry loop
                     except AbortedError:
                         raise
@@ -567,16 +573,17 @@ class Engine:
                     finally:
                         # 无论成功失败都清除活跃流引用
                         self._active_stream = None
+                # end-while of API call with retry loop
 
                 # 若所有重试都失败且 final 为 None，终止本回合
-                if final is None:
+                if final_full_msg is None:
                     self._messages.pop()
                     return
 
                 # 将助手回复追加到消息历史
                 self._messages.append({
                     "role": "assistant",
-                    "content": _normalize_message_content(final.content),
+                    "content": _normalize_message_content(final_full_msg.content),
                 })
                 self._persist(self._messages[-1])
 
@@ -588,13 +595,13 @@ class Engine:
                 for tool_use in tool_uses:
                     if self._aborted:
                         raise AbortedError()
-                    yield ("tool_call", _block_name(tool_use), _block_input(tool_use))
+                    yield ("tool_call", _get_block_name(tool_use), _get_block_input(tool_use))
                     # 执行工具并拿到结果
-                    result = self._execute_tool(tool_use)
-                    yield ("tool_result", _block_name(tool_use), _block_input(tool_use), result)
+                    result: ToolResult = self._execute_tool(tool_use)
+                    yield ("tool_result", _get_block_name(tool_use), _get_block_input(tool_use), result)
                     tool_results.append({
                         "type": "tool_result",
-                        "tool_use_id": _block_id(tool_use),
+                        "tool_use_id": _get_block_id(tool_use),
                         "content": result.content,
                         "is_error": result.is_error,
                     })
@@ -605,12 +612,13 @@ class Engine:
                     "content": _normalize_message_content(tool_results),
                 })
                 self._persist(self._messages[-1])
+            # end-while of conversation turn
         except AbortedError:
             # 中止时回滚消息到回合开始前的状态
             self.cancel_turn()
             raise
 
-    def _execute_tool(self, tool_use) -> ToolResult:
+    def _execute_tool(self, tool_use:str) -> ToolResult:
         """
         执行单个工具调用并返回结果。
 
@@ -632,9 +640,9 @@ class Engine:
             >>> result.is_error
             False
         """
-        tool_name = _block_name(tool_use)
-        tool_input = _block_input(tool_use)
-        tool = self._tools.get(tool_name)
+        tool_name = _get_block_name(tool_use)
+        tool_input = _get_block_input(tool_use)
+        tool: Tool | None = self._tool_dict.get(tool_name)
         if tool is None:
             return ToolResult(content=f"Unknown tool: {tool_name}", is_error=True)
 
@@ -655,7 +663,7 @@ class Engine:
                 except Exception:
                     old_lines = None
 
-            result = tool.execute(**tool_input)
+            result: ToolResult = tool.execute(**tool_input)
 
             # Track line changes for Edit/Write
             if self._cost_tracker and old_lines is not None and not result.is_error:
@@ -675,7 +683,7 @@ class Engine:
             return ToolResult(content=f"Tool error: {e}", is_error=True)
 
 
-def _block_type(block: Any) -> str | None:
+def _get_block_type(block: Any) -> str | None:
     """
     获取内容块的类型字段。
 
@@ -694,7 +702,7 @@ def _block_type(block: Any) -> str | None:
     return getattr(block, "type", None)
 
 
-def _block_name(block: Any) -> str:
+def _get_block_name(block: Any) -> str:
     """
     获取工具调用块的工具名称。
 
@@ -713,7 +721,7 @@ def _block_name(block: Any) -> str:
     return str(getattr(block, "name", ""))
 
 
-def _block_id(block: Any) -> str:
+def _get_block_id(block: Any) -> str:
     """
     获取工具调用块的唯一 ID。
 
@@ -731,7 +739,7 @@ def _block_id(block: Any) -> str:
         return str(block.get("id", ""))
     return str(getattr(block, "id", ""))
 
-def _block_input(block: Any) -> dict[str, Any]:
+def _get_block_input(block: Any) -> dict[str, Any]:
     """
     获取block的input
 

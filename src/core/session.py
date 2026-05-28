@@ -22,9 +22,9 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, List
 
-
+# 默认为个人用户主目录下的 ~/.mini-claude/sessions 目录
 _SESSIONS_ROOT = Path.home() / ".mini-claude" / "sessions"
 
 
@@ -212,7 +212,7 @@ class SessionStore:
                  session_id: str | None = None,
                  mode: str | None = None):
         """初始化会话存储，创建必要的目录结构。"""
-        self.session_id = session_id or uuid.uuid4().hex
+        self.session_id = session_id or uuid.uuid4().hex # uuid.uuid4().hex 生成一个随机的 32 位十六进制字符串（如 "a3f8b2c1d4e5..."), .hex去掉了其中的横线
         self.cwd = cwd
         self.model = model
         self.mode = mode
@@ -221,7 +221,7 @@ class SessionStore:
         self._jsonl_path = self._dir / f"{self.session_id}.jsonl"
         self._meta_path = self._dir / f"{self.session_id}.meta.json"
         self._message_count = 0
-        self._title: str = ""
+        self._title: str = ""  # session的标题
 
     # -- writing -----------------------------------------------------------
 
@@ -239,10 +239,10 @@ class SessionStore:
         Example:
             >>> store.append_message({"role": "user", "content": "hello"})
         """
-        safe = _serialize_message(message)
-        safe["_ts"] = _now_iso()  # 添加时间戳字段
+        safe_dt = _serialize_message(message)
+        safe_dt["_ts"] = _now_iso()  # 添加时间戳字段
         with open(self._jsonl_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(safe, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(safe_dt, ensure_ascii=False) + "\n")
         self._message_count += 1
 
         # 从首条用户消息自动生成标题
@@ -323,11 +323,11 @@ class SessionStore:
         Example:
             >>> sessions = SessionStore.list_sessions("/home/user/proj")
         """
-        d = _SESSIONS_ROOT / _sanitize_cwd(cwd)
-        if not d.exists():
+        directory: Path = _SESSIONS_ROOT / _sanitize_cwd(cwd)
+        if not directory.exists():
             return []
         results: list[SessionMeta] = []
-        for meta_file in d.glob("*.meta.json"):
+        for meta_file in directory.glob("*.meta.json"):
             try:
                 with open(meta_file, encoding="utf-8") as fh:
                     data = json.load(fh)
@@ -357,7 +357,7 @@ class SessionStore:
         if meta_path.exists():
             with open(meta_path, encoding="utf-8") as fh:
                 meta = SessionMeta(**json.load(fh))
-        messages = cls.load_messages(session_id, cwd)
+        messages:List[dict]= cls.load_messages(session_id, cwd)
         return meta, messages
 
 

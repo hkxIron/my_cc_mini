@@ -31,7 +31,7 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
-from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.containers import HSplit, Window, FloatContainer, Float
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
@@ -41,6 +41,9 @@ from rich.console import Console
 from rich.live import Live
 from rich.spinner import Spinner
 from rich.text import Text
+
+from core.sandbox.checker import DependencyCheck
+from core.sandbox.config import SandboxConfig
 
 from .config import load_app_config
 from .coordinator import (
@@ -324,9 +327,17 @@ def _bordered_prompt(
     )
 
     kb = KeyBindings()
+    
 
+    """
+    原来能正常工作是因为 @kb.add('!') 装饰器会把函数注册到 KeyBindings 内部的映射表中（按键 → 回调列表）。
+    注册后，函数名就不再有意义了——prompt_toolkit 通过按键序列查找回调，不通过函数名。
+    所以用 _ 不会冲突：每次赋值只是覆盖了局部变量 _，但装饰器已经拿到了函数引用。
+
+    不过 _ 的缺点是调试时堆栈跟踪全显示 _，不好定位。现在已改为有意义的名称（handle_exclamation、handle_enter 等）， 方便调试和阅读。
+    """
     @kb.add('!')
-    def _(event):
+    def handle_exclamation(event: KeyPressEvent):
         """感叹号键：空输入时切换终端模式，非空时正常插入字符。"""
         if not buf.text:
             # Toggle terminal mode in-place, no submit
@@ -336,7 +347,7 @@ def _bordered_prompt(
             buf.insert_text('!')
 
     @kb.add('enter')
-    def _(event):
+    def handle_enter(event: KeyPressEvent):
         """回车键：反斜杠续行时插入换行，否则提交输入。"""
         # Feature: backslash + Enter = newline continuation
         # Check at key-binding level to avoid buffer.reset() clearing text
@@ -347,17 +358,17 @@ def _bordered_prompt(
             buf.validate_and_handle()
 
     @kb.add('escape', 'enter')
-    def _(event):
+    def handle_alt_enter(event: KeyPressEvent):
         """Alt+Enter：插入换行（多行输入）。"""
         buf.insert_text('\n')
 
     @kb.add('c-c')
-    def _(event):
+    def handle_ctrl_c(event: KeyPressEvent):
         """Ctrl+C：抛出 KeyboardInterrupt 中断当前操作。"""
         event.app.exit(exception=KeyboardInterrupt())
 
     @kb.add('c-d')
-    def _(event):
+    def handle_ctrl_d(event: KeyPressEvent):
         """Ctrl+D：空缓冲区时抛出 EOFError 退出 REPL。"""
         if not buf.text:
             event.app.exit(exception=EOFError())
@@ -521,7 +532,9 @@ class _SpinnerManager:
             self._live = None
 
 
-def run_query(engine: Engine, user_input: str | list, print_mode: bool,
+def run_query(engine: Engine, 
+              user_input: str | list, 
+              print_mode: bool,
               permissions: PermissionChecker | None = None) -> None:
     """
     执行单轮对话查询。
@@ -623,6 +636,16 @@ def _run_dream(engine: Engine, memory_dir: Path,
     将当前消息快照保存，提交 dream prompt 让模型整合记忆，
     完成后恢复原有消息并更新系统提示词。
 
+    操作步骤：
+    保存当前对话消息 → saved_messages = list(engine.messages)
+    清空消息列表 → engine.messages = []
+    构建 dream prompt → build_dream_prompt(memory_dir) 生成记忆整合指令
+    让 LLM 执行记忆整合 → run_query(engine, dream_prompt, ...) 在空上下文中跑一次 agent 循环，模型会读取/整理记忆文件
+    恢复原消息 → engine.messages = saved_messages
+    重建系统提示词 → 重新加载更新后的 MEMORY.md
+    记录整合时间 → record_consolidation(memory_dir)
+    本质上是一个"做梦"机制——暂停当前对话，让模型在独立的空上下文中整理跨会话记忆（KAIROS 记忆系统），完成后恢复原对话，并刷新系统提示词中的记忆索引。
+
     Args:
         engine: 对话引擎实例
         memory_dir: 记忆存储目录路径
@@ -692,7 +715,7 @@ def main() -> None:
         parser.error(str(exc))
 
     # 沙箱初始化
-    sandbox_config = load_sandbox_config(app_config.config_paths)
+    sandbox_config: SandboxConfig = load_sandbox_config(app_config.config_paths)
     sandbox_mgr = SandboxManager(config=sandbox_config)
 
     # 记忆系统初始化
@@ -973,11 +996,35 @@ def main() -> None:
                 pass
 
     def _drain_worker_notifications() -> None:
-        """排空 worker 通知队列，将每条通知作为新的查询提交给引擎。"""
+        """排空 worker 通知队列，将每条通知作为新的查询提交给引擎。
+        本质是一个轮询模式——主循环在每次迭代开头清空通知队列，把 worker 结果喂给协调者处理。
+
+        当前设计是轮询模式——每次 REPL 循环顶部检查一次队列。效率分析：
+
+        当前方案没有问题，因为：
+
+        REPL 主循环本身会阻塞在等待用户输入上（prompt_toolkit 的 prompt()）
+        只有用户按回车提交后，才会 drain 一次通知
+        get_nowait() 是 O(1) 操作，不消耗 CPU
+        潜在不足：
+
+        worker 完成到通知被处理之间有延迟——必须等用户下一次输入才触发
+        如果用户长时间不输入，worker 结果就一直积压
+        更优的设计：
+
+        事件驱动 + prompt_toolkit 的异步输入：用 asyncio 或 prompt_toolkit 的 input_hook，在用户输入等待期间监听队列，有通知立即打断输入状态并处理
+
+        fd 通知管道：创建一个 os.pipe()，worker 完成时写一个字节，主线程用 select() 同时监听 stdin 和 pipe fd，哪个先就绪就处理哪个
+
+        回调注入：worker 完成时直接通过 prompt_toolkit 的 app.invalidate() 触发 UI 刷新，在刷新回调中处理通知
+
+        不过对于 CLI 智能体来说，当前方案已经足够实用——用户在协调器模式下通常会频繁交互，延迟感知不大。如果要做到"worker 完成立即打印通知"，方案 2 最简洁。
+        """
         if not is_coordinator_mode():
             return
         while True:
             notifications = worker_manager.drain_notifications()
+            # 没有通知时，退出循环
             if not notifications:
                 return
             for notification in notifications:
@@ -1106,12 +1153,12 @@ def main() -> None:
             continue
 
         # 接近 token 限制时自动压缩上下文
-        if should_compact(engine.get_messages(), model=app_config.model,
+        if should_compact(engine.get_messages(), 
+                          model=app_config.model,
                           last_input_tokens=cost_tracker.last_input_tokens):
             console.print("[dim]Auto-compacting conversation…[/dim]")
             try:
-                new_msgs, _ = compact_service.compact(
-                    engine.get_messages(), engine.get_system_prompt())
+                new_msgs, _ = compact_service.compact(engine.get_messages(), engine.get_system_prompt())
                 engine.set_messages(new_msgs)
                 console.print(f"[dim]Context compressed to {estimate_tokens(new_msgs):,} tokens.[/dim]")
             except Exception as e:
@@ -1144,8 +1191,9 @@ def main() -> None:
 
         if _companion_addressed:
             continue
-
+        # 接收用户输入，提交查询，流式输出响应
         run_query(engine, _parse_input(user_input), print_mode=False, permissions=permissions)
+        # 等待worker通知并处理，确保在每轮对话结束后及时响应后台任务更新
         _drain_worker_notifications()
 
         # 每轮对话结束后在后台触发伴侣观察者
@@ -1228,8 +1276,9 @@ def _handle_sandbox_command(
     Example:
         >>> _handle_sandbox_command("/sandbox status", mgr, console)
     """
-    parts = user_input.strip().split(maxsplit=2)
-    subcmd = parts[1] if len(parts) > 1 else ""
+    parts = user_input.strip().split(maxsplit=2)  
+    # parts[0] 是 "/sandbox"，parts[1] 是子命令（如 "status"），parts[2] 是子命令参数（如排除模式或设置模式）
+    subcmd = parts[1] if len(parts) > 1 else "" 
 
     if subcmd == "status" or subcmd == "":
         _show_sandbox_status(mgr, con)
@@ -1298,7 +1347,7 @@ def _interactive_sandbox_setup(mgr: SandboxManager, con: Console) -> None:
     Example:
         >>> _interactive_sandbox_setup(sandbox_mgr, console)
     """
-    dep = mgr.check_dependencies()
+    dep: DependencyCheck = mgr.check_dependencies()
     if dep.errors:
         con.print("[bold red]Cannot enable sandbox:[/bold red]")
         for e in dep.errors:

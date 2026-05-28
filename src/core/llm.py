@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Iterator, Union
 
 import anthropic
 import httpx
@@ -409,7 +409,7 @@ class LLMClient:
             True
         """
         # httpx 层面的网络错误对所有提供商都可重试
-        if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError)):
+        if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError)): # 等价于isinstance(exc, A) or isinstance(exc, B) or isinstance(exc, C)
             return True
         if self.provider == _OPENAI_PROVIDER:
             return openai is not None and isinstance(
@@ -548,7 +548,7 @@ class LLMClient:
         response = self._client.chat.completions.create(**params)
         # 取第一个 choice 的 message
         choice = response.choices[0].message if response.choices else None
-        usage = _usage_from_openai(getattr(response, "usage", None))
+        usage = _get_usage_from_openai(getattr(response, "usage", None))
         return LLMMessage(
             content=_normalize_openai_message(choice),
             usage=usage,
@@ -572,7 +572,7 @@ class _AnthropicStream:
     def __init__(
         self,
         *,
-        client: Any,
+        client: LLMClient|None,
         model: str,
         max_tokens: int,
         messages: list[dict[str, Any]],
@@ -597,12 +597,19 @@ class _AnthropicStream:
             tools=tools,
             messages=messages,
         )
-        self._ctx = None
+        self._ctx:Union[anthropic.MessageStreamManager, None] = None
         self.text_stream: Iterator[str] = iter(())
 
     def __enter__(self):
         """进入上下文管理器，启动流式连接。"""
-        self._ctx = self._raw.__enter__()
+        """
+        本质上 MessageStreamManager 只是管理生命周期的壳，__enter__() 真正建立连接并返回可迭代的 MessageStream。
+        它有以下几个重要属性和方法：
+        text_stream：一个逐片段 yield 文本的迭代器（第 606 行用到）
+        get_final_message()：流结束后获取完整消息
+        内部处理 SSE 事件解析、usage 统计等
+        """
+        self._ctx = self._raw.__enter__() # 返回的是 Anthropic SDK 中的 MessageStreamManager（一个上下文管理器）
         self.text_stream = iter(self._ctx.text_stream)
         return self
 
@@ -689,18 +696,18 @@ class _OpenAIStream:
         self._stream = None
         self._text_parts: list[str] = []
         # 存储流式接收的工具调用片段，按 index 分组
-        self._tool_calls: dict[int, dict[str, Any]] = {}
+        self._index_to_tool_calls: dict[int, dict[str, Any]] = {}
         self._usage: LLMUsage | None = None
         self.text_stream: Iterator[str] = iter(())
 
     def __enter__(self):
-        """进入上下文管理器，发起流式请求。"""
+        """with 进入上下文管理器，发起流式请求。"""
         self._stream = self._client.chat.completions.create(**self._params)
         self.text_stream = self._iter_text()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        """退出上下文管理器，关闭流。"""
+        """with 退出上下文管理器，关闭流。"""
         self.close()
         return False
 
@@ -715,10 +722,24 @@ class _OpenAIStream:
 
     def _iter_text(self) -> Iterator[str]:
         """
-        从 SSE chunk 流中提取文本和工具调用信息。
+        从 SSE chunk 流中提取文本和工具调用信息, 仅用于显式。
 
         逐 chunk 解析 OpenAI 的流式响应，将文本内容即时 yield，
         同时在内部累积工具调用的参数片段。
+
+        流式响应的分片粒度取决于服务端的 token 生成和网络传输，不保证按单词或语义边界切分。
+        例如 "Hello world" 可能被切成：
+
+
+        chunk 1: delta.content = "Hel"
+        chunk 2: delta.content = "lo wor"
+        chunk 3: delta.content = "ld"
+        但这对当前代码没有影响，因为：
+
+        文本内容：只是 append 到 self._text_parts 列表，最后在 get_final_message() 中 "".join(self._text_parts) 拼接成完整字符串
+        tool_calls 的 arguments：同样是 entry["arguments"] += arguments 逐片拼接，最终一次性 json.loads
+        所以流式处理中唯一实时消费的是第 740 行 yield content——这用于逐字打印到终端，分片到哪就打印到哪，
+        用户看到的是"逐字蹦出"的效果，单词被拆开打印在视觉上无感。
 
         Yields:
             每个 chunk 中的文本内容片段
@@ -731,39 +752,103 @@ class _OpenAIStream:
             # 部分 chunk 可能携带 usage 信息（如设置了 stream_options）
             usage = getattr(chunk, "usage", None)
             if usage is not None:
-                self._usage = _usage_from_openai(usage)
-            for choice in _value(chunk, "choices", []) or []:
-                delta = _value(choice, "delta", {}) or {}
-                content = _value(delta, "content")
+                self._usage = _get_usage_from_openai(usage)
+
+            """
+            这是 OpenAI 流式 vs 非流式响应结构的区别：
+
+            非流式响应中，完整消息在 choice.message 里：
+            {
+                "choices": [{
+                    "message": {
+                    "content": "完整文本",
+                    "tool_calls": [{"id": "...", "function": {...}}]
+                    }
+                }]
+            }
+
+            流式响应中，每个 chunk 是增量片段，放在 choice.delta 里：
+            {
+                "choices": [{
+                    "delta": {
+                        "content": "文本片段",
+                        "tool_calls": [{"index": 0, "function": {"arguments": "片段"}}]
+                    }
+                }]
+            }
+            delta 的含义就是"增量"——每个 chunk 只携带相对上一个 chunk 新增的部分。
+            这是 OpenAI SSE 流式协议的设计：用 message 表示完整消息，用 delta 表示流式增量。
+            所以在流式模式下，content 和 tool_calls 都必须从 delta 中提取。
+
+            生成器暂停时，所有局部变量都保持冻结状态。
+            yield 暂停的是整个函数的执行帧（frame），包括所有局部变量 chunk、choice、delta都原封不动地保留在栈帧中。
+            恢复时从 yield 下一行继续，用的还是同一个 delta。
+
+            完整的一次循环迭代：
+            for chunk in self._stream:          # 取到 chunk_A
+                for choice in chunk.choices:     # 取到 choice_A
+                    delta = choice.delta         # delta_A
+
+                    if content:
+                        yield content            # ← 暂停，delta_A 冻结在栈帧中
+
+                    # ← 恢复后，delta 仍然是 delta_A
+                    for tool_call in delta.tool_calls:  # 处理的是同一个 delta_A 的 tool_calls
+                        ...
+
+                # choice 循环结束，回到外层
+            # chunk 循环的下一次迭代才会取 chunk_B
+            因此，chunk 变成下一个，只发生在外层 for chunk in self._stream 进入下一次迭代时——那要等当前 chunk 的所有处理
+            （包括 yield 恢复后的 tool_call 部分）都执行完。            
+            """
+
+            # 注意：每个chunk本身肯定为合法的json,而非一个截断的非法json
+            for choice in _get_value(chunk, "choices", []) or []: # 不仅只取choice[0]
+                delta = _get_value(choice, "delta", {}) or {}
+                content = _get_value(delta, "content")
                 if content:
                     self._text_parts.append(content)
                     yield content
+
                 # 处理流式工具调用片段
-                for tool_call in _value(delta, "tool_calls", []) or []:
-                    index = int(_value(tool_call, "index", 0) or 0)
-                    # 为每个 index 创建累积条目
-                    entry = self._tool_calls.setdefault(index, {
-                        "id": "",
-                        "name": "",
-                        "arguments": "",
-                    })
-                    tool_id = _value(tool_call, "id")
+                """
+                OpenAI 流式响应中，一个 tool_call 一定会被拆分到多个 chunk 里传输。典型的分片模式：
+
+                chunk 1: {"tool_calls": [{"index": 0, "id": "call_Read_1234", "function": {"name": "Read", "arguments": ""}}]}
+                chunk 2: {"tool_calls": [{"index": 0, "function": {"arguments": "{\"file"}}]}
+                chunk 3: {"tool_calls": [{"index": 0, "function": {"arguments": "_path\":"}}]}
+                chunk 4: {"tool_calls": [{"index": 0, "function": {"arguments": " \"/tmp/a\"}"}}]}
+                代码通过以下机制处理分片拼接：
+                1. 按 index 建立累积字典（第 745 行）：self._tool_calls.setdefault(index, {...}) 为每个工具调用创建一个条目
+                2. id 和 name 只在首个 chunk 出现，后续 chunk 这些字段为空，所以用 if tool_id: / if name: 只在有值时赋值（第 751、755 行）
+                3. arguments 逐片追加（第 760 行）：entry["arguments"] += arguments，把分散在多个 chunk 里的 JSON 字符串片段拼成完整 JSON
+
+                最终在 get_final_message() 中，才对拼接完成的 arguments 做一次性的 json.loads 解析，组装为完整的 tool_use 块。
+                """
+                for tool_call in _get_value(delta, "tool_calls", []) or []:
+                    index = int(_get_value(tool_call, "index", 0) or 0)
+                    # 为每个 index 创建累积条目, 为后续提取tool_call准备
+                    entry = self._index_to_tool_calls.setdefault(index, { "id": "", "name": "", "arguments": "", })
+                    tool_id = _get_value(tool_call, "id")
                     if tool_id:
                         entry["id"] = tool_id
-                    function = _value(tool_call, "function", {}) or {}
-                    name = _value(function, "name")
+                    function = _get_value(tool_call, "function", {}) or {}
+                    name = _get_value(function, "name")
                     if name:
                         entry["name"] = name
-                    arguments = _value(function, "arguments")
+                    arguments = _get_value(function, "arguments")
                     if arguments:
                         # 参数是分块传输的 JSON 字符串，需要拼接
                         entry["arguments"] += arguments
+                # end of tool_call
+            # end of choice 
+        # end of chunk
 
     def get_final_message(self) -> LLMMessage:
         """
-        将累积的流式数据组装为完整的 LLMMessage。
+        将累积的流式数据_text_parts 组装为完整的 LLMMessage。
 
-        将文本片段拼接为完整文本块，将工具调用参数解析为字典。
+        将流式文本片段拼接为完整文本块，将工具调用参数解析为字典。
 
         Returns:
             包含完整文本和工具调用的 LLMMessage
@@ -777,9 +862,10 @@ class _OpenAIStream:
         text = "".join(self._text_parts)
         if text:
             content.append({"type": "text", "text": text})
+
         # 按 index 顺序处理所有工具调用
-        for index in sorted(self._tool_calls):
-            tool_call = self._tool_calls[index]
+        for index in sorted(self._index_to_tool_calls):
+            tool_call = self._index_to_tool_calls[index]
             raw_args = tool_call.get("arguments", "").strip()
             parsed_args: Any = {}
             if raw_args:
@@ -833,30 +919,30 @@ def _normalize_anthropic_block(block: Any) -> dict[str, Any] | None:
         >>> _normalize_anthropic_block(TextBlock(type="text", text="hi"))
         {"type": "text", "text": "hi"}
     """
-    block_type = _value(block, "type")
+    block_type = _get_value(block, "type")
     if block_type == "text":
-        return {"type": "text", "text": _value(block, "text", "")}
+        return {"type": "text", "text": _get_value(block, "text", "")}
     if block_type == "tool_use":
         return {
             "type": "tool_use",
-            "id": _value(block, "id", ""),
-            "name": _value(block, "name", ""),
-            "input": _value(block, "input", {}) or {},
+            "id": _get_value(block, "id", ""),
+            "name": _get_value(block, "name", ""),
+            "input": _get_value(block, "input", {}) or {},
         }
     if block_type == "tool_result":
         normalized = {
             "type": "tool_result",
-            "tool_use_id": _value(block, "tool_use_id", ""),
-            "content": _value(block, "content", ""),
+            "tool_use_id": _get_value(block, "tool_use_id", ""),
+            "content": _get_value(block, "content", ""),
         }
-        is_error = _value(block, "is_error")
+        is_error = _get_value(block, "is_error")
         if is_error is not None:
             normalized["is_error"] = bool(is_error)
         return normalized
     if block_type == "image":
         return {
             "type": "image",
-            "source": _value(block, "source", {}),
+            "source": _get_value(block, "source", {}),
         }
     # 尝试将未知类型转为字典
     if isinstance(block, dict):
@@ -886,12 +972,47 @@ def _normalize_openai_message(message: Any) -> list[dict[str, Any]]:
     if message is None:
         return []
     content: list[dict[str, Any]] = []
-    text = _extract_openai_text(_value(message, "content"))
+    #reasoning = _get_value(message, "reasoning_content")
+    # if reasoning:
+    #     content.append({"type": "thinking", "thinking": reasoning})
+    text = _extract_openai_text(_get_value(message, "content"))
     if text:
         content.append({"type": "text", "text": text})
     # 处理工具调用
-    for tool_call in _value(message, "tool_calls", []) or []:
-        arguments = _value(_value(tool_call, "function", {}) or {}, "arguments", "") or ""
+    """
+    OpenAI API 响应中 message.tool_calls 的典型结构：
+    {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+        {
+        "id": "call_abc123",
+        "type": "function",
+        "function": {
+            "name": "Read",
+            "arguments": "{\"file_path\": \"/home/user/main.py\", \"offset\": 0, \"limit\": 50}"
+        }
+        },
+        {
+        "id": "call_def456",
+        "type": "function",
+        "function": {
+            "name": "Bash",
+            "arguments": "{\"command\": \"ls -la\"}"
+        }
+        }
+    ]
+    }
+
+    关键点：
+        id：工具调用的唯一标识，用于后续返回 tool result 时关联
+        function.name：工具名称
+        function.arguments：JSON 字符串（不是对象），所以代码中需要 json.loads(arguments) 解析
+
+    最终被转为统一格式 {"type": "tool_use", "id": "...", "name": "...", "input": {...}}，与 Anthropic 原生格式对齐
+    """
+    for tool_call in _get_value(message, "tool_calls", []) or []:
+        arguments = _get_value(_get_value(tool_call, "function", {}) or {}, "arguments", "") or ""
         parsed_args: Any = {}
         if arguments:
             try:
@@ -900,8 +1021,8 @@ def _normalize_openai_message(message: Any) -> list[dict[str, Any]]:
                 parsed_args = {}
         content.append({
             "type": "tool_use",
-            "id": _value(tool_call, "id", ""),
-            "name": _value(_value(tool_call, "function", {}) or {}, "name", ""),
+            "id": _get_value(tool_call, "id", ""),
+            "name": _get_value(_get_value(tool_call, "function", {}) or {}, "name", ""),
             "input": parsed_args if isinstance(parsed_args, dict) else {},
         })
     return content
@@ -909,7 +1030,7 @@ def _normalize_openai_message(message: Any) -> list[dict[str, Any]]:
 
 def _extract_openai_text(content: Any) -> str:
     """
-    从 OpenAI 消息的 content 字段中提取纯文本。
+    从 OpenAI 消息的 content 字段中提取纯文本, 注意：此处并不提取think的内容
 
     content 可能是纯字符串、None 或内容块数组（多模态场景）。
 
@@ -932,9 +1053,9 @@ def _extract_openai_text(content: Any) -> str:
     # 多模态 content 数组格式
     parts: list[str] = []
     for item in content:
-        item_type = _value(item, "type")
+        item_type = _get_value(item, "type")
         if item_type == "text":
-            text = _value(item, "text")
+            text = _get_value(item, "text")
             if isinstance(text, str):
                 parts.append(text)
             elif isinstance(text, dict):
@@ -959,14 +1080,14 @@ def _usage_from_anthropic(usage: Any) -> LLMUsage | None:
     if usage is None:
         return None
     return LLMUsage(
-        input_tokens=int(_value(usage, "input_tokens", 0) or 0),
-        output_tokens=int(_value(usage, "output_tokens", 0) or 0),
-        cache_read_input_tokens=int(_value(usage, "cache_read_input_tokens", 0) or 0),
-        cache_creation_input_tokens=int(_value(usage, "cache_creation_input_tokens", 0) or 0),
+        input_tokens=int(_get_value(usage, "input_tokens", 0) or 0),
+        output_tokens=int(_get_value(usage, "output_tokens", 0) or 0),
+        cache_read_input_tokens=int(_get_value(usage, "cache_read_input_tokens", 0) or 0),
+        cache_creation_input_tokens=int(_get_value(usage, "cache_creation_input_tokens", 0) or 0),
     )
 
 
-def _usage_from_openai(usage: Any) -> LLMUsage | None:
+def _get_usage_from_openai(usage: Any) -> LLMUsage | None:
     """
     从 OpenAI 响应中提取 Token 用量信息。
 
@@ -986,8 +1107,8 @@ def _usage_from_openai(usage: Any) -> LLMUsage | None:
     if usage is None:
         return None
     return LLMUsage(
-        input_tokens=int(_value(usage, "prompt_tokens", 0) or 0),
-        output_tokens=int(_value(usage, "completion_tokens", 0) or 0),
+        input_tokens=int(_get_value(usage, "prompt_tokens", 0) or 0),
+        output_tokens=int(_get_value(usage, "completion_tokens", 0) or 0),
     )
 
 
@@ -1059,7 +1180,38 @@ def _to_openai_messages(system: str | None, messages: list[dict[str, Any]]) -> l
 
     Example:
         >>> _to_openai_messages("你是助手", [{"role": "user", "content": "你好"}])
-        [{"role": "system", "content": "你是助手"}, {"role": "user", "content": "你好"}]
+        [{"role": "system", "content": "你是助手"}, 
+         {"role": "user", "content": "读取一下文件内容"},
+         {"role": "assistant", "tool_calls": {"id":"FileRead_1234", "type":"function":{ "name":"FileRead", "arguments":{ "path":"/home/user/test.txt"}}}, "content": null},
+         {"role": "tool", "tool_call_id": "FileRead_1234", "content": "file content here..."},
+         ]
+
+    --------------------------
+    role: assistant + tool_calls — 模型发起工具调用（"我要调用 Read 函数"）
+
+    {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call_abc1234", # id的作用是关联工具调用和后续结果的桥梁，模型在 tool_calls 中指定 id，执行工具后系统用同样的 id 返回结果，模型根据这个 id 知道哪个工具调用得到了哪个结果
+            "type": "function",
+            "function": {"name": "Read", "arguments": "{\"file_path\": \"/tmp/a.py\"}"}
+        }]
+    }
+    role: tool — 系统返回工具执行结果（"Read 的结果是..."）
+
+    {
+        "role": "tool",
+        "tool_call_id": "call_abc1234",
+        "content": "文件内容..."
+    }
+    完整的一轮工具调用对话：
+
+    user:      "读一下 /tmp/a.py"
+    assistant: tool_calls: [Read("/tmp/a.py")]     ← 模型决定调用工具
+    tool:      tool_call_id=call_abc, "文件内容"    ← 执行结果回传给模型
+    assistant: "这个文件的内容是..."                 ← 模型根据结果回复
+    这段代码的作用是把内部统一的 Anthropic 格式（type: tool_use / type: tool_result 都放在 content 数组里）转换成 OpenAI 格式（用不同的 role 区分）。
     """
     out: list[dict[str, Any]] = []
     # 将 system prompt 转为 system 角色消息
@@ -1214,7 +1366,7 @@ def _tool_result_to_text(content: Any) -> str:
     return json.dumps(content, ensure_ascii=False)
 
 
-def _value(obj: Any, key: str, default: Any = None) -> Any:
+def _get_value(obj: Any, key: str, default: Any = None) -> Any:
     """
     统一从 dict 或对象中获取属性值。
 
@@ -1229,9 +1381,9 @@ def _value(obj: Any, key: str, default: Any = None) -> Any:
         属性值，若不存在则返回默认值
 
     Example:
-        >>> _value({"name": "test"}, "name")
+        >>> _get_value({"name": "test"}, "name")
         "test"
-        >>> _value(some_object, "name", "default")
+        >>> _get_value(some_object, "name", "default")
         "default"
     """
     if obj is None:

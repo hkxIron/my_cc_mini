@@ -53,7 +53,7 @@ def build_system_prompt(cwd: str | None = None, memory_dir: Path | None = None) 
         >>> "Working directory: /home/user/project" in prompt
         True
     """
-    parts = [_BASE_PROMPT]
+    parts: list[str] = [_BASE_PROMPT]
     parts.append(f"\n# Environment\nToday's date: {date.today().isoformat()}")
 
     cwd = cwd or str(Path.cwd())
