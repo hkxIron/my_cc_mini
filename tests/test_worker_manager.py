@@ -48,7 +48,7 @@ def _wait_for_notification(manager: WorkerManager, timeout: float = 1.0) -> str:
 
 def test_worker_manager_spawns_and_reports_completion():
     engine = _FakeEngine("complete")
-    manager = WorkerManager(build_worker_engine=lambda: engine)
+    manager = WorkerManager(build_worker_engine_fn=lambda: engine)
 
     launched = manager.spawn(description="Inspect", prompt="read the file")
     notification = _wait_for_notification(manager)
@@ -62,7 +62,7 @@ def test_worker_manager_spawns_and_reports_completion():
 
 def test_worker_manager_can_continue_completed_task():
     engine = _FakeEngine("complete")
-    manager = WorkerManager(build_worker_engine=lambda: engine)
+    manager = WorkerManager(build_worker_engine_fn=lambda: engine)
 
     launched = manager.spawn(description="Inspect", prompt="first")
     _wait_for_notification(manager)
@@ -75,7 +75,7 @@ def test_worker_manager_can_continue_completed_task():
 
 def test_worker_manager_can_stop_running_task():
     engine = _FakeEngine("abortable")
-    manager = WorkerManager(build_worker_engine=lambda: engine)
+    manager = WorkerManager(build_worker_engine_fn=lambda: engine)
 
     launched = manager.spawn(description="Long task", prompt="wait")
     manager.stop_task(task_id=launched["task_id"])

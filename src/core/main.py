@@ -19,6 +19,7 @@ import argparse
 import base64
 import mimetypes
 import re
+from subprocess import CompletedProcess
 import sys
 import time
 import threading
@@ -44,6 +45,7 @@ from rich.text import Text
 
 from core.sandbox.checker import DependencyCheck
 from core.sandbox.config import SandboxConfig
+from core.session import SessionMeta
 
 from .config import load_app_config
 from .coordinator import (
@@ -57,7 +59,7 @@ from .coordinator import (
 )
 from .context import build_system_prompt
 from .cost_tracker import CostTracker
-from .engine import AbortedError, Engine
+from .llm_engine import AbortedError, LLMEngine
 from .session import SessionStore
 from .compact import CompactService, estimate_tokens, should_compact
 from .commands import parse_command, handle_command, CommandContext
@@ -504,7 +506,7 @@ class _SpinnerManager:
         """
         self._spinner_text = text
         self._live = Live(
-            Spinner("dots", text=Text(self._spinner_text, style="dim")),
+            renderable=Spinner("dots", text=Text(self._spinner_text, style="dim")),
             console=self._console,
             refresh_per_second=12,
         )
@@ -520,7 +522,7 @@ class _SpinnerManager:
         self._spinner_text = text
         if self._live is not None:
             self._live.update(
-                Spinner("dots", text=Text(self._spinner_text, style="dim"))
+                renderable=Spinner("dots", text=Text(self._spinner_text, style="dim"))
             )
 
     def stop(self):
@@ -532,12 +534,30 @@ class _SpinnerManager:
             self._live = None
 
 
-def run_query(engine: Engine, 
+def run_query(engine: LLMEngine, 
               user_input: str | list, 
               print_mode: bool,
               permissions: PermissionChecker | None = None) -> None:
     """
     执行单轮对话查询。
+
+    调用 LLM → 收到 tool_use → 执行工具 → 结果回传 LLM → 再次调用 → ...
+    直到 LLM 不再调用工具，循环结束
+
+    核心的 run_query()（第 537 行）中的 agent 循环
+
+    for event in engine.submit_user_query(user_input):   ← 进入 engine 的 agent 循环
+        │
+        ├─ event == "text"        → 流式打印文本到终端        （第 576 行）
+        ├─ event == "waiting"     → 显示 spinner             （第 587 行）
+        ├─ event == "tool_call"   → 打印工具调用预览          （第 593 行）
+        ├─ event == "tool_result" → 打印工具执行结果          （第 601 行）
+        ├─ event == "error"       → 打印错误                 （第 612 行）
+        │
+        └─ engine.submit_user_query 内部会自动循环：
+            调用 LLM → 收到 tool_use → 执行工具 → 结果回传 LLM → 再次调用 → ...
+            直到 LLM 不再调用工具，循环结束
+
 
     处理用户输入，通过 Engine 提交给模型，流式输出响应文本，
     并处理工具调用。支持通过 Ctrl+C 或 Esc 取消当前轮次。
@@ -551,21 +571,21 @@ def run_query(engine: Engine,
     Example:
         >>> run_query(engine, "Hello", print_mode=False, permissions=checker)
     """
-    listener = EscListener(on_cancel=engine.abort)
+    esc_listener = EscListener(engine.abort)
     if permissions:
-        permissions.set_esc_listener(listener)
+        permissions.set_esc_listener(esc_listener)
 
     spinner = _SpinnerManager(console)
     first_text = True
     streaming = False
 
     try:
-        with listener:
+        with esc_listener:
             spinner.start("Thinking…")
 
-            for event in engine.submit(user_input):
-                # 在流式输出期间检查 Esc 键取消
-                if streaming and listener.check_esc_nonblocking():
+            for event in engine.submit_user_query(user_input):
+                # 在流式输出期间检查 Esc 键取消， 就会终止任何进行中的llm任务
+                if streaming and esc_listener.check_esc_nonblocking():
                     spinner.stop()
                     engine.cancel_turn()
                     console.print("\n[dim yellow]⏹ Turn cancelled (Esc)[/dim yellow]")
@@ -574,7 +594,7 @@ def run_query(engine: Engine,
                 if event[0] == "text":
                     if first_text:
                         spinner.stop()
-                        listener.pause()  # 文本输出时暂停 Esc 监听
+                        esc_listener.pause()  # 文本输出时暂停 Esc 监听
                         streaming = True
                         first_text = False
                     if print_mode:
@@ -585,16 +605,16 @@ def run_query(engine: Engine,
                 elif event[0] == "waiting":
                     # 模型正在准备工具调用
                     streaming = False
-                    listener.resume()
+                    esc_listener.resume()
                     spinner.start("Preparing tool call…")
 
                 elif event[0] == "tool_call":
                     spinner.stop()
                     streaming = False
-                    listener.pause()
+                    esc_listener.pause() # 工具执行中，暂停 Esc 监听，避免误触取消整个回合
                     _, tool_name, tool_input = event
                     preview = _tool_preview(tool_name, tool_input)
-                    console.print(f"\n[dim]↳ {tool_name}({preview}) …[/dim]")
+                    console.print(f"\n[dim]↳ {tool_name}({preview}) …[/dim]") # [dim] 暗淡灰色
 
                 elif event[0] == "tool_result":
                     _, tool_name, tool_input, result = event
@@ -603,7 +623,7 @@ def run_query(engine: Engine,
                     if result.is_error:
                         console.print(f"  [red]{result.content[:300]}[/red]")
                     streaming = False
-                    listener.resume()  # 工具执行完毕，恢复 Esc 监听
+                    esc_listener.resume()  # 工具执行完毕，恢复 Esc 监听
                     spinner.start("Thinking…")
                     first_text = True
 
@@ -628,7 +648,7 @@ def run_query(engine: Engine,
         console.print()
 
 
-def _run_dream(engine: Engine, memory_dir: Path,
+def _run_dream(engine: LLMEngine, memory_dir: Path,
                permissions: PermissionChecker) -> None:
     """
     运行 dream 记忆整合任务。
@@ -735,8 +755,11 @@ def main() -> None:
     def _build_base_tools() -> list:
         """构建基础工具列表（不含协调器专用工具）。"""
         return [
-            FileReadTool(), GlobTool(), GrepTool(),
-            FileEditTool(), FileWriteTool(),
+            FileReadTool(), 
+            GlobTool(), 
+            GrepTool(),
+            FileEditTool(), 
+            FileWriteTool(),
             BashTool(sandbox_manager=sandbox_mgr),
         ]
 
@@ -752,23 +775,20 @@ def main() -> None:
         Returns:
             完整的系统提示词字符串
         """
-        prompt = build_system_prompt(cwd=cwd, memory_dir=memory_dir)
+        prompt: str = build_system_prompt(cwd=cwd, memory_dir=memory_dir)
         if skills_section:
             prompt += "\n\n" + skills_section
         if coordinator_enabled:
-            extra = get_coordinator_user_context(worker_tool_names)
-            worker_context = extra.get("workerToolsContext")
+            extra: dict[str, str] = get_coordinator_user_context(worker_tool_names)
+            worker_context: str | None = extra.get("workerToolsContext")
             if worker_context:
                 prompt += "\n\n# Coordinator Context\n" + worker_context
             prompt += "\n\n" + get_coordinator_system_prompt()
         return prompt
 
-    permissions = PermissionChecker(
-        auto_approve=args.auto_approve,
-        sandbox_manager=sandbox_mgr,
-    )
+    permissions = PermissionChecker( auto_approve=args.auto_approve, sandbox_manager=sandbox_mgr,)
 
-    def _build_worker_engine() -> Engine:
+    def _build_worker_engine() -> LLMEngine:
         """为后台 worker 构建独立的 Engine 实例（自动审批权限）。"""
         worker_permissions = PermissionChecker(
             auto_approve=True,
@@ -778,7 +798,7 @@ def main() -> None:
         if skills_section:
             worker_prompt += "\n\n" + skills_section
         worker_prompt += "\n\n" + get_worker_system_prompt()
-        return Engine(
+        return LLMEngine(
             tools=_build_base_tools(),
             system_prompt=worker_prompt,
             permission_checker=worker_permissions,
@@ -790,7 +810,8 @@ def main() -> None:
             effort=app_config.effort,
         )
 
-    worker_manager = WorkerManager(build_worker_engine=_build_worker_engine)
+    # worker_manager 负责协调器模式下的后台任务调度和工具调用，内部使用独立的 LLMEngine 实例执行任务，权限自动批准以避免交互式审批干扰主会话
+    worker_manager = WorkerManager(build_worker_engine_fn=_build_worker_engine)
 
     def _build_tools_for_mode(coordinator_enabled: bool) -> list:
         """
@@ -824,9 +845,9 @@ def main() -> None:
             mode=current_session_mode(),
         )
 
-    engine = Engine(
-        tools=_build_tools_for_mode(coordinator_enabled),
-        system_prompt=_build_system_prompt_for_mode(coordinator_enabled),
+    llm_engine = LLMEngine(
+        tools=_build_tools_for_mode(coordinator_enabled=coordinator_enabled),
+        system_prompt=_build_system_prompt_for_mode(coordinator_enabled=coordinator_enabled),
         permission_checker=permissions,
         provider=app_config.provider,
         api_key=app_config.api_key,
@@ -838,7 +859,7 @@ def main() -> None:
         cost_tracker=cost_tracker,
     )
     compact_service = CompactService(
-        client=engine._client,
+        client=llm_engine._client,
         model=app_config.model,
         effort=app_config.effort,
     )
@@ -855,21 +876,21 @@ def main() -> None:
         """
         warning = match_session_mode(session_mode)
         enabled = is_coordinator_mode()
-        engine.set_tools(_build_tools_for_mode(enabled))
-        engine.system_prompt = _build_system_prompt_for_mode(enabled)
+        llm_engine.set_tools(_build_tools_for_mode(enabled))
+        llm_engine.system_prompt = _build_system_prompt_for_mode(enabled)
         if session_store is not None:
             session_store.mode = current_session_mode()
         return warning
 
     # 处理 --resume 参数：恢复之前的会话
     if args.resume and session_store is not None:
-        sessions = SessionStore.list_sessions(cwd)
+        sessions: list[SessionMeta] = SessionStore.list_sessions(cwd)
         target = None
         try:
             # 尝试按数字索引查找
             idx = int(args.resume) - 1
             if 0 <= idx < len(sessions):
-                target = sessions[idx]
+                target: SessionMeta = sessions[idx]
         except ValueError:
             # 按会话 ID 前缀模糊匹配
             needle = args.resume.lower()
@@ -881,14 +902,14 @@ def main() -> None:
             meta, msgs = SessionStore.load_session(target.session_id, cwd)
             if msgs:
                 warning = _apply_session_mode(meta.mode if meta is not None else None)
-                engine.set_messages(msgs)
+                llm_engine.set_messages(msgs)
                 session_store = SessionStore(
                     cwd=cwd,
                     model=app_config.model,
                     session_id=target.session_id,
                     mode=current_session_mode(),
                 )
-                engine.set_session_store(session_store)
+                llm_engine.set_session_store(session_store)
                 console.print(f"[green]✓[/green] Resumed: {target.title[:50]}  "
                               f"({len(msgs)} messages)")
                 if warning:
@@ -899,7 +920,7 @@ def main() -> None:
     # 非交互式 / 管道模式处理
     if args.print or args.prompt:
         prompt_text = args.prompt or sys.stdin.read()
-        run_query(engine, _parse_input(prompt_text), print_mode=args.print, permissions=permissions)
+        run_query(llm_engine, _parse_input(prompt_text), print_mode=args.print, permissions=permissions)
         if worker_manager.has_running_tasks():
             console.print(
                 "\n[dim]Background workers are still running. Use interactive mode "
@@ -939,7 +960,7 @@ def main() -> None:
         import subprocess
         console.print(f"[dim]$ {cmd}[/dim]")
         try:
-            result = subprocess.run(
+            result: CompletedProcess[str] = subprocess.run(
                 cmd, shell=True, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
@@ -1006,8 +1027,8 @@ def main() -> None:
         REPL 主循环本身会阻塞在等待用户输入上（prompt_toolkit 的 prompt()）
         只有用户按回车提交后，才会 drain 一次通知
         get_nowait() 是 O(1) 操作，不消耗 CPU
-        潜在不足：
 
+        潜在不足：
         worker 完成到通知被处理之间有延迟——必须等用户下一次输入才触发
         如果用户长时间不输入，worker 结果就一直积压
         更优的设计：
@@ -1027,9 +1048,50 @@ def main() -> None:
             # 没有通知时，退出循环
             if not notifications:
                 return
+            # 处理消息
             for notification in notifications:
                 console.print("\n[dim]Worker update received.[/dim]")
-                run_query(engine, notification, print_mode=False, permissions=permissions)
+                run_query(llm_engine, notification, print_mode=False, permissions=permissions)
+    # end of _drain_worker_notifications()
+
+    """
+    主循环结构（REPL）
+
+    第 1038 行: while True:                        ← 主循环开始
+    │
+    ├─ 第 1039 行: _drain_worker_notifications()    ← ① 处理后台 worker 通知
+    │
+    ├─ 第 1059 行: user_input = _bordered_prompt()  ← ② 接收用户输入（阻塞等待）
+    │
+    ├─ 第 1090-1158 行: 各种前置处理                ← ③ 斜杠命令/shell/退出等分流
+    │
+    ├─ 第 1160 行: should_compact() ...             ← ④ 自动压缩上下文（如果接近 token 上限）
+    │
+    ├─ 第 1200 行: run_query(engine, ...)           ← ⑤ 核心：提交给 LLM 并处理
+    │
+    ├─ 第 1202 行: _drain_worker_notifications()    ← ⑥ 再次检查 worker 通知
+    │
+    ├─ 第 1237 行: extract_memory_tags(...)         ← ⑦ 提取记忆标签
+    │
+    └─ 回到 while True 顶部
+
+
+    核心的 run_query()（第 537 行）中的 agent 循环
+    第 568 行: for event in engine.submit(user_input):   ← 进入 engine 的 agent 循环
+    │
+    ├─ event == "text"        → 流式打印文本到终端        （第 576 行）
+    ├─ event == "waiting"     → 显示 spinner             （第 587 行）
+    ├─ event == "tool_call"   → 打印工具调用预览          （第 593 行）
+    ├─ event == "tool_result" → 打印工具执行结果          （第 601 行）
+    ├─ event == "error"       → 打印错误                 （第 612 行）
+    │
+    └─ engine.submit 内部会自动循环：
+        调用 LLM → 收到 tool_use → 执行工具 → 结果回传 LLM → 再次调用 → ...
+        直到 LLM 不再调用工具，循环结束
+
+    一句话总结：主循环在第 1038 行的 while True，接收输入在第 1059 行，真正请求大模型+工具循环在第 1200 行的 run_query → 内部 engine.submit() 是完整的 agentic 循环（LLM ↔ 工具反复执行直到任务完成）。
+    
+    """
 
     while True:
         _drain_worker_notifications()
@@ -1117,7 +1179,7 @@ def main() -> None:
                 from .buddy.commands import handle_buddy_command
                 handle_buddy_command(
                     cmd_args,
-                    engine._client,
+                    llm_engine._client,
                     console,
                     app_config.buddy_model or app_config.model,
                 )
@@ -1131,15 +1193,16 @@ def main() -> None:
                 except Exception:
                     pass
                 continue
+
             cmd_ctx = CommandContext(
-                engine=engine,
+                engine=llm_engine,
                 session_store=session_store,
                 compact_service=compact_service,
                 console=console,
                 app_config=app_config,
                 memory_dir=memory_dir,
                 permissions=permissions,
-                run_dream=lambda: _run_dream(engine, memory_dir, permissions),
+                run_dream=lambda: _run_dream(llm_engine, memory_dir, permissions),
                 cost_tracker=cost_tracker,
                 new_session_store=lambda: SessionStore(
                     cwd=cwd,
@@ -1153,13 +1216,13 @@ def main() -> None:
             continue
 
         # 接近 token 限制时自动压缩上下文
-        if should_compact(engine.get_messages(), 
+        if should_compact(llm_engine.get_messages(), 
                           model=app_config.model,
                           last_input_tokens=cost_tracker.last_input_tokens):
             console.print("[dim]Auto-compacting conversation…[/dim]")
             try:
-                new_msgs, _ = compact_service.compact(engine.get_messages(), engine.get_system_prompt())
-                engine.set_messages(new_msgs)
+                new_msgs, _ = compact_service.compact(llm_engine.get_messages(), llm_engine.get_system_prompt())
+                llm_engine.set_messages(new_msgs)
                 console.print(f"[dim]Context compressed to {estimate_tokens(new_msgs):,} tokens.[/dim]")
             except Exception as e:
                 console.print(f"[dim red]Auto-compact failed: {e}[/dim red]")
@@ -1180,7 +1243,7 @@ def main() -> None:
                         _set_reaction(text, print_to_terminal=True)
                         reply_event.set()
                     fire_companion_observer(
-                        '', comp, engine._client, _direct_reply,
+                        '', comp, llm_engine._client, _direct_reply,
                         model=app_config.buddy_model or app_config.model,
                         user_msg=user_input,
                     )
@@ -1192,7 +1255,7 @@ def main() -> None:
         if _companion_addressed:
             continue
         # 接收用户输入，提交查询，流式输出响应
-        run_query(engine, _parse_input(user_input), print_mode=False, permissions=permissions)
+        run_query(llm_engine, _parse_input(user_input), print_mode=False, permissions=permissions)
         # 等待worker通知并处理，确保在每轮对话结束后及时响应后台任务更新
         _drain_worker_notifications()
 
@@ -1203,8 +1266,8 @@ def main() -> None:
             from .buddy.observer import fire_companion_observer
             if not load_companion_muted():
                 comp = get_companion()
-                if comp and engine._messages:
-                    last_msg = engine._messages[-1]
+                if comp and llm_engine._messages:
+                    last_msg = llm_engine._messages[-1]
                     if last_msg.get("role") == "assistant":
                         content = last_msg.get("content", "")
                         if isinstance(content, str):
@@ -1221,7 +1284,7 @@ def main() -> None:
                             assistant_text = str(content)
                         if assistant_text.strip():
                             fire_companion_observer(
-                                assistant_text, comp, engine._client, _set_reaction,
+                                assistant_text, comp, llm_engine._client, _set_reaction,
                                 model=app_config.buddy_model or app_config.model,
                                 user_msg=user_input,
                             )
@@ -1229,7 +1292,7 @@ def main() -> None:
             pass  # Non-essential
 
         # 对话后处理：提取 <memory> 标签中的记忆内容
-        text = engine.last_assistant_text()
+        text = llm_engine.last_assistant_text()
         for mem in extract_memory_tags(text):
             append_to_daily_log(memory_dir, mem)
 
@@ -1245,7 +1308,7 @@ def main() -> None:
         ):
             if try_acquire_lock(memory_dir):
                 console.print("\n[dim]Auto-dream triggered (enough time + sessions since last consolidation)…[/dim]")
-                _run_dream(engine, memory_dir, permissions)
+                _run_dream(llm_engine, memory_dir, permissions)
                 release_lock(memory_dir)
     # End of while REPL loop
 

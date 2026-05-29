@@ -59,7 +59,7 @@ class EscListener:
         ...         ...
     """
 
-    def __init__(self, on_cancel: Callable[[], None] | None = None):
+    def __init__(self, on_cancel_fn: Callable[[], None] | None = None):
         """初始化 ESC 监听器。
 
         Args:
@@ -69,7 +69,7 @@ class EscListener:
             >>> listener = EscListener(on_cancel=lambda: print("cancelled"))
         """
         self.pressed = False
-        self._on_cancel = on_cancel
+        self._on_cancel = on_cancel_fn
         self._stop = threading.Event()  # 停止信号
         self._paused = threading.Event()   # set = 暂停, clear = 运行
         self._thread: threading.Thread | None = None
@@ -281,7 +281,7 @@ if not _HAS_TERMIOS:
             ...     pass
         """
 
-        def __init__(self, on_cancel: Callable[[], None] | None = None):
+        def __init__(self, on_cancel_fn: Callable[[], None] | None = None):
             """初始化 Windows ESC 监听器。
 
             Args:
@@ -291,7 +291,7 @@ if not _HAS_TERMIOS:
                 >>> listener = EscListener(on_cancel=lambda: print("cancelled"))
             """
             self.pressed = False
-            self._on_cancel = on_cancel
+            self._on_cancel_hook = on_cancel_fn
             self._stop = threading.Event()
             self._paused = threading.Event()   # set = 暂停, clear = 运行
             self._thread: threading.Thread | None = None
@@ -311,6 +311,7 @@ if not _HAS_TERMIOS:
             self.pressed = False
             self._stop.clear()
             self._paused.clear()
+            # 启动一个线程来监听 ESC 键，使用 msvcrt.kbhit() 和 msvcrt.getch() 检测按键
             self._thread = threading.Thread(target=self._listen, daemon=True)
             self._thread.start()
             return self
@@ -366,8 +367,8 @@ if not _HAS_TERMIOS:
             while msvcrt.kbhit():
                 if msvcrt.getch() == b'\x1b':
                     self.pressed = True
-                    if self._on_cancel:
-                        self._on_cancel()
+                    if self._on_cancel_hook:
+                        self._on_cancel_hook()
                     return True
             return False
 
@@ -397,6 +398,6 @@ if not _HAS_TERMIOS:
                     continue
                 if msvcrt.getch() == b'\x1b':
                     self.pressed = True
-                    if self._on_cancel:
-                        self._on_cancel()
+                    if self._on_cancel_hook:
+                        self._on_cancel_hook()
                     return

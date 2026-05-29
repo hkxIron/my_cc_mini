@@ -1,5 +1,5 @@
 from unittest.mock import MagicMock, patch, PropertyMock
-from core.engine import Engine, AbortedError
+from core.engine import LLMEngine, AbortedError
 from core.tools.base import Tool, ToolResult
 from core.permissions import PermissionChecker
 
@@ -34,7 +34,7 @@ def _make_text_stream(text: str):
 
 
 def _make_engine():
-    return Engine(
+    return LLMEngine(
         tools=[DummyTool()],
         system_prompt="test",
         permission_checker=PermissionChecker(auto_approve=True),

@@ -69,6 +69,12 @@ cd cc-mini
 pip install -e ".[dev]"
 ```
 
+ -e 就是 editable（可编辑）模式，安装时创建的是指向源码目录的符号链接，不是拷贝。改了代码立即生效，无需重新安装。
+只有以下情况需要重新 pip install -e .：
+
+修改了 pyproject.toml 中的依赖项（新增/删除第三方包）
+修改了入口点（[project.scripts]）配置
+
 ### Set API Key
 
 ```bash

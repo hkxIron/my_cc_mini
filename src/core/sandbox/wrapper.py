@@ -63,6 +63,22 @@ bwrap_cmd = wrap_command(command, config, cwd="/home/user/project")
 #   --unshare-net --die-with-parent --unshare-pid \
 #   --ro-bind /home/user/project/.cc-mini.toml /home/user/project/.cc-mini.toml \
 #   -- /bin/sh -c "python script.py --process-data"
+#
+# 参数解释：
+# --ro-bind / /                  将宿主根目录只读挂载到沙箱（沙箱可读不可写）
+# --dev /dev                     在沙箱内创建基本设备节点（/dev/null, /dev/zero 等）
+# --proc /proc                   挂载 /proc 文件系统（进程信息，部分程序依赖）
+# --tmpfs /tmp                   沙箱内的 /tmp 为独立内存文件系统（写入不影响宿主）
+# --bind src dst                 可读写挂载（output 目录需要写入权限）
+# --ro-bind src dst              只读挂载指定文件（如 .env 配置可读不可改）
+# --tmpfs path                   用空的 tmpfs 覆盖敏感目录（如 secret，沙箱内不可见原内容）
+# --chdir dir                    设置沙箱内的工作目录
+# --unshare-net                  隔离网络命名空间（沙箱内无法访问网络）
+# --die-with-parent              父进程退出时自动杀死沙箱进程（防止孤儿进程）
+# --unshare-pid                  隔离 PID 命名空间（沙箱内看不到宿主其他进程）
+# -- cmd                         分隔符后为沙箱内实际执行的命令
+
+
 """
 
 

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .compact import CompactService
     from .config import AppConfig
     from .cost_tracker import CostTracker
-    from .engine import Engine
+    from .engine import LLMEngine
     from .permissions import PermissionChecker
     from .session import SessionStore
 
@@ -56,7 +56,7 @@ class CommandContext:
         >>> ctx = CommandContext(engine=engine, session_store=store,
         ...     compact_service=compact, console=Console(), app_config=cfg)
     """
-    engine: Engine
+    engine: LLMEngine
     session_store: SessionStore | None
     compact_service: CompactService
     console: Console

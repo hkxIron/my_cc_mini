@@ -29,6 +29,7 @@ class AgentTool(Tool):
     """
 
     name = "Agent"
+    # 后台任务工作器
     description = (
         "Spawn a background worker for research, implementation, or "
         "verification. Returns immediately with a task_id. Final results "
@@ -56,7 +57,7 @@ class AgentTool(Tool):
         Args:
             manager: 工作器管理器实例，用于管理后台工作器的生命周期
         """
-        self._manager = manager
+        self._manager: WorkerManager = manager
 
     def execute(
         self,
@@ -83,12 +84,8 @@ class AgentTool(Tool):
             'task_abc123'
         """
         try:
-            # 通过管理器派遣新的工作器任务
-            payload = self._manager.spawn(
-                description=description,
-                prompt=prompt,
-                subagent_type=subagent_type,
-            )
+            # 通过创建新线程来执行任务, 注意，并不是直接执行，而是创建一个后台任务，立即返回 task_id，最终结果会通过 <task-notification> 消息异步到达
+            payload: dict[str, str] = self._manager.spawn(description=description, prompt=prompt, subagent_type=subagent_type,)
         except ValueError as exc:
             return ToolResult(content=f"Error: {exc}", is_error=True)
         return ToolResult(content=json.dumps(payload, ensure_ascii=False))

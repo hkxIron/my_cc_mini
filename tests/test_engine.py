@@ -1,5 +1,5 @@
 from unittest.mock import MagicMock, patch
-from core.engine import Engine
+from core.engine import LLMEngine
 from core.config import default_max_tokens_for_model
 from core.tools.base import Tool, ToolResult
 from core.permissions import PermissionChecker
@@ -19,7 +19,7 @@ class EchoTool(Tool):
 
 
 def _make_engine(auto_approve=True):
-    return Engine(
+    return LLMEngine(
         tools=[EchoTool()],
         system_prompt="You are a test assistant.",
         permission_checker=PermissionChecker(auto_approve=auto_approve),
@@ -66,7 +66,7 @@ def _make_tool_then_text_response(tool_name, tool_input, tool_use_id, text):
 def test_engine_returns_text_events():
     engine = _make_engine()
     with patch.object(engine._client, "stream_messages", return_value=_make_text_response("hello")):
-        events = list(engine.submit("hi"))
+        events = list(engine.submit_user_query("hi"))
     text_events = [e for e in events if e[0] == "text"]
     assert any("hello" in e[1] for e in text_events)
 
@@ -76,7 +76,7 @@ def test_engine_executes_tool_and_loops():
     streams = _make_tool_then_text_response("Echo", {"message": "world"}, "tu_1", "done")
 
     with patch.object(engine._client, "stream_messages", side_effect=streams):
-        events = list(engine.submit("use the echo tool"))
+        events = list(engine.submit_user_query("use the echo tool"))
 
     tool_result_events = [e for e in events if e[0] == "tool_result"]
     assert len(tool_result_events) == 1
@@ -91,7 +91,7 @@ def test_engine_denied_tool_returns_error_result():
 
     with patch.object(engine._permissions, "_prompt_user", return_value="deny"):
         with patch.object(engine._client, "stream_messages", side_effect=streams):
-            events = list(engine.submit("echo hi"))
+            events = list(engine.submit_user_query("echo hi"))
 
     tool_result_events = [e for e in events if e[0] == "tool_result"]
     assert tool_result_events[0][3].is_error
@@ -102,7 +102,7 @@ def test_engine_unknown_tool_returns_error():
     streams = _make_tool_then_text_response("UnknownTool", {}, "tu_3", "done")
 
     with patch.object(engine._client, "stream_messages", side_effect=streams):
-        events = list(engine.submit("use unknown"))
+        events = list(engine.submit_user_query("use unknown"))
 
     tool_result_events = [e for e in events if e[0] == "tool_result"]
     assert tool_result_events[0][3].is_error
@@ -110,7 +110,7 @@ def test_engine_unknown_tool_returns_error():
 
 
 def test_engine_uses_model_specific_default_max_tokens():
-    engine = Engine(
+    engine = LLMEngine(
         tools=[EchoTool()],
         system_prompt="You are a test assistant.",
         permission_checker=PermissionChecker(auto_approve=True),
@@ -118,7 +118,7 @@ def test_engine_uses_model_specific_default_max_tokens():
     )
 
     with patch.object(engine._client, "stream_messages", return_value=_make_text_response("hello")) as stream:
-        list(engine.submit("hi"))
+        list(engine.submit_user_query("hi"))
 
     assert stream.call_args.kwargs["model"] == "claude-sonnet-4"
     assert stream.call_args.kwargs["max_tokens"] == default_max_tokens_for_model("claude-sonnet-4")
@@ -129,7 +129,7 @@ def test_engine_normalizes_assistant_tool_use_blocks_before_retrying():
     streams = _make_tool_then_text_response("Echo", {"message": "world"}, "tu_1", "done")
 
     with patch.object(engine._client, "stream_messages", side_effect=streams) as stream:
-        list(engine.submit("use the echo tool"))
+        list(engine.submit_user_query("use the echo tool"))
 
     second_messages = stream.call_args_list[1].kwargs["messages"]
     assistant_message = second_messages[1]
@@ -149,7 +149,7 @@ def test_engine_normalizes_tool_result_blocks_before_follow_up_request():
     streams = _make_tool_then_text_response("Echo", {"message": "world"}, "tu_1", "done")
 
     with patch.object(engine._client, "stream_messages", side_effect=streams) as stream:
-        list(engine.submit("use the echo tool"))
+        list(engine.submit_user_query("use the echo tool"))
 
     second_messages = stream.call_args_list[1].kwargs["messages"]
     tool_result_message = second_messages[2]

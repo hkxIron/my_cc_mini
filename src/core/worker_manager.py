@@ -20,7 +20,7 @@ from queue import Empty, Queue
 from typing import Callable
 from xml.sax.saxutils import escape
 
-from .engine import AbortedError, Engine
+from .llm_engine import AbortedError, LLMEngine
 
 
 @dataclass
@@ -41,7 +41,7 @@ class WorkerUsage:
 
 
 @dataclass
-class WorkerTask:
+class LLMWorkerTask:
     """单个工作者任务的状态与数据。
 
     Args:
@@ -60,7 +60,7 @@ class WorkerTask:
     """
     task_id: str
     description: str
-    engine: Engine # 大模型引擎实例，负责执行任务
+    engine: LLMEngine # 大模型引擎实例，负责执行任务
     status: str = "idle"
     summary: str = ""
     result: str = ""
@@ -82,10 +82,10 @@ class WorkerManager:
         >>> result = manager.spawn(description="分析代码", prompt="请分析...")
     """
 
-    def __init__(self, build_worker_engine: Callable[[], object]):
+    def __init__(self, build_worker_engine_fn: Callable[[], object]):
         """初始化工作者管理器。"""
-        self._build_worker_engine_fn: Callable[[], object] = build_worker_engine
-        self._tasks: dict[str, WorkerTask] = {}  # task_id -> WorkerTask 映射
+        self._build_worker_engine_fn: Callable[[], object] = build_worker_engine_fn
+        self._llm_tasks: dict[str, LLMWorkerTask] = {}  # task_id -> WorkerTask 映射
         self._task_lock = threading.Lock()  # 保护 _tasks 字典的线程锁
         self._notifications_queue: Queue[str] = Queue()  # 完成通知队列
 
@@ -119,20 +119,20 @@ class WorkerManager:
         if subagent_type != "worker":
             raise ValueError("Only subagent_type='worker' is supported.")
 
-        task = WorkerTask(
+        llm_task = LLMWorkerTask(
             task_id=f"agent-{uuid.uuid4().hex[:8]}",
             description=description.strip() or "Worker task",
             engine=self._build_worker_engine_fn(),
         )
         with self._task_lock:
-            self._tasks[task.task_id] = task
+            self._llm_tasks[llm_task.task_id] = llm_task
 
-        self._start(task, prompt)
+        self._start(llm_task, prompt)
 
         return {
-            "task_id": task.task_id,
+            "task_id": llm_task.task_id,
             "status": "started",
-            "description": task.description,
+            "description": llm_task.description,
         }
 
     def continue_task(self, *, task_id: str, message: str) -> dict[str, str]:
@@ -153,7 +153,7 @@ class WorkerManager:
         Example:
             >>> manager.continue_task(task_id="agent-abc", message="继续分析第二个文件")
         """
-        task = self._get_task(task_id)
+        task: LLMWorkerTask = self._get_task(task_id)
         if self._task_is_running(task):
             raise ValueError("Task is still running. Wait for it to finish before continuing it.")
         self._start(task, message)
@@ -178,7 +178,7 @@ class WorkerManager:
             >>> manager.stop_task(task_id="agent-abc")
             {"task_id": "agent-abc", "status": "stopping", ...}
         """
-        task = self._get_task(task_id)
+        task: LLMWorkerTask = self._get_task(task_id)
         if not self._task_is_running(task):
             return {
                 "task_id": task.task_id,
@@ -226,9 +226,9 @@ class WorkerManager:
             False
         """
         with self._task_lock:
-            return any(self._task_is_running(task) for task in self._tasks.values())
+            return any(self._task_is_running(task) for task in self._llm_tasks.values())
 
-    def _get_task(self, task_id: str) -> WorkerTask:
+    def _get_task(self, task_id: str) -> LLMWorkerTask:
         """按 ID 获取工作者任务，不存在则抛出异常。
 
         Args:
@@ -244,13 +244,13 @@ class WorkerManager:
             >>> task = manager._get_task("agent-abc")
         """
         with self._task_lock:
-            task = self._tasks.get(task_id)
+            task = self._llm_tasks.get(task_id)
         if task is None:
             raise ValueError(f"Unknown task id: {task_id}")
         return task
 
     @staticmethod
-    def _task_is_running(task: WorkerTask) -> bool:
+    def _task_is_running(task: LLMWorkerTask) -> bool:
         """判断任务是否正在运行（线程存活）。
 
         Args:
@@ -265,7 +265,7 @@ class WorkerManager:
         """
         return task.thread is not None and task.thread.is_alive()
 
-    def _start(self, task: WorkerTask, prompt: str) -> None:
+    def _start(self, llm_task: LLMWorkerTask, prompt: str) -> None:
         """启动工作者任务的后台执行线程。
 
         重置任务状态并创建守护线程来运行任务。
@@ -280,19 +280,19 @@ class WorkerManager:
         Example:
             >>> manager._start(task, "请分析代码")
         """
-        task.status = "running"
-        task.summary = ""
-        task.result = ""
-        task.usage = WorkerUsage()
-        task.thread = threading.Thread(
+        llm_task.status = "running"
+        llm_task.summary = ""
+        llm_task.result = ""
+        llm_task.usage = WorkerUsage()
+        llm_task.thread = threading.Thread(
             target=self._run_task,
-            name=task.task_id,
-            args=(task, prompt),
+            name=llm_task.task_id,
+            args=(llm_task, prompt),
             daemon=True,  # 守护线程，主进程退出时自动终止
         )
-        task.thread.start()
+        llm_task.thread.start()
 
-    def _run_task(self, task: WorkerTask, prompt: str) -> None:
+    def _run_task(self, task: LLMWorkerTask, prompt: str) -> None:
         """在后台线程中实际执行工作者任务。
 
         遍历引擎的事件流，收集文本输出和使用量统计，
@@ -326,7 +326,7 @@ class WorkerManager:
 
             所以真正的"执行"发生在 Engine.submit() 内部（定义在 engine.py），那里是 LLM 调用 + 工具执行的 agentic 循环。_run_task 只是在后台线程中驱动这个循环并汇总结果
             """
-            for event in task.engine.submit(prompt):
+            for event in task.engine.submit_user_query(prompt):
                 event_kind = event[0]
                 if event_kind == "text":
                     parts.append(event[1])
@@ -367,7 +367,7 @@ class WorkerManager:
         # 后台worker将完成通知放入队列供协调者消费
         self._notifications_queue.put(self._render_notification(task))
 
-    def _render_notification(self, task: WorkerTask) -> str:
+    def _render_notification(self, task: LLMWorkerTask) -> str:
         """将任务完成信息渲染为 XML 格式的通知字符串。
 
         生成 <task-notification> 格式的 XML，包含任务 ID、状态、
