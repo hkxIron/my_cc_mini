@@ -943,16 +943,16 @@ def main() -> None:
     console.print('[dim]Esc or Ctrl+C to cancel, Ctrl+C twice to exit[/dim]')
 
     _file_history = FileHistory(str(_HISTORY_FILE))
-
     # 跟踪上次 Ctrl+C 时间，实现双击退出（对应 useDoublePress）
     last_ctrlc_time = 0.0
-
     # 终端模式状态 — 通过 "!" 按键绑定切换的共享可变引用
     _terminal_mode_ref = [False]
 
     def _run_shell(cmd: str) -> None:
         """
         执行 shell 命令并打印输出。
+
+        比如输入!ls时调用，cmd 就是 "ls"。
 
         Args:
             cmd: 要执行的 shell 命令字符串
@@ -970,6 +970,7 @@ def main() -> None:
                 console.print(f"[red][exit {result.returncode}][/red]")
         except Exception as exc:
             console.print(f"[red]Error: {exc}[/red]")
+    # end of _run_shell()
 
     # 伴侣动画器 — 驱动底部工具栏的实时闲置动画
     # 对应 CompanionSprite.tsx 基于 tick 的动画系统
@@ -1015,8 +1016,9 @@ def main() -> None:
                     console.print(f'\n[{color}]{face} {comp.name}:[/{color}] [{color} italic]{text}[/{color} italic]')
             except Exception:
                 pass
+    # end of _set_reaction()
 
-    def _drain_worker_notifications() -> None:
+    def _get_all_worker_notifications() -> None:
         """排空 worker 通知队列，将每条通知作为新的查询提交给引擎。
         本质是一个轮询模式——主循环在每次迭代开头清空通知队列，把 worker 结果喂给协调者处理。
 
@@ -1031,6 +1033,7 @@ def main() -> None:
         潜在不足：
         worker 完成到通知被处理之间有延迟——必须等用户下一次输入才触发
         如果用户长时间不输入，worker 结果就一直积压
+
         更优的设计：
 
         事件驱动 + prompt_toolkit 的异步输入：用 asyncio 或 prompt_toolkit 的 input_hook，在用户输入等待期间监听队列，有通知立即打断输入状态并处理
@@ -1044,7 +1047,7 @@ def main() -> None:
         if not is_coordinator_mode():
             return
         while True:
-            notifications = worker_manager.drain_notifications()
+            notifications = worker_manager.get_all_notifications()
             # 没有通知时，退出循环
             if not notifications:
                 return
@@ -1059,7 +1062,7 @@ def main() -> None:
 
     第 1038 行: while True:                        ← 主循环开始
     │
-    ├─ 第 1039 行: _drain_worker_notifications()    ← ① 处理后台 worker 通知
+    ├─ 第 1039 行: _get_all_worker_notifications()    ← ① 处理后台 worker 通知
     │
     ├─ 第 1059 行: user_input = _bordered_prompt()  ← ② 接收用户输入（阻塞等待）
     │
@@ -1069,7 +1072,7 @@ def main() -> None:
     │
     ├─ 第 1200 行: run_query(engine, ...)           ← ⑤ 核心：提交给 LLM 并处理
     │
-    ├─ 第 1202 行: _drain_worker_notifications()    ← ⑥ 再次检查 worker 通知
+    ├─ 第 1202 行: _get_all_worker_notifications()    ← ⑥ 再次检查 worker 通知
     │
     ├─ 第 1237 行: extract_memory_tags(...)         ← ⑦ 提取记忆标签
     │
@@ -1094,7 +1097,7 @@ def main() -> None:
     """
 
     while True:
-        _drain_worker_notifications()
+        _get_all_worker_notifications()
 
         # 每次提示前启动/重启动画器（捕获新孵化的伴侣）
         if animator is None:
@@ -1167,7 +1170,7 @@ def main() -> None:
             _handle_sandbox_command(user_input, sandbox_mgr, console)
             continue
 
-        # 斜杠命令处理（会话、压缩、帮助等）
+        # 斜杠命令处理（会话、压缩、帮助等）, 如：/memory, /model, /session, /compact, /help 等
         cmd = parse_command(user_input)
         if cmd is not None:
             cmd_name, cmd_args = cmd
@@ -1254,10 +1257,11 @@ def main() -> None:
 
         if _companion_addressed:
             continue
+        # NOTE： MAIN 主循环在这里提交用户输入，进入 LLMEngine 的 agent 循环（run_query → engine.submit），模型会根据输入和上下文决定是否调用工具，直到完成响应。期间会持续检查 Esc 取消和 worker 通知。
         # 接收用户输入，提交查询，流式输出响应
         run_query(llm_engine, _parse_input(user_input), print_mode=False, permissions=permissions)
         # 等待worker通知并处理，确保在每轮对话结束后及时响应后台任务更新
-        _drain_worker_notifications()
+        _get_all_worker_notifications()
 
         # 每轮对话结束后在后台触发伴侣观察者
         try:

@@ -39,7 +39,7 @@ class _FakeEngine:
 def _wait_for_notification(manager: WorkerManager, timeout: float = 1.0) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        notifications = manager.drain_notifications()
+        notifications = manager.get_all_notifications()
         if notifications:
             return notifications[0]
         time.sleep(0.01)

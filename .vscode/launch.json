@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "cc-mini debug",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "core.main", // module 模式，直接指定要运行的模块，VSCode 会自动设置 PYTHONPATH
+      "cwd": "${workspaceFolder}/src",
+      "console": "integratedTerminal"
+    }
+  ]
+}

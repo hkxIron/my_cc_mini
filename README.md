@@ -69,11 +69,66 @@ cd cc-mini
 pip install -e ".[dev]"
 ```
 
- -e 就是 editable（可编辑）模式，安装时创建的是指向源码目录的符号链接，不是拷贝。改了代码立即生效，无需重新安装。
+
+
+pip install -e 就是 editable（可编辑）模式，安装时创建的是指向源码目录的符号链接，不是拷贝。改了代码立即生效，无需重新安装。
 只有以下情况需要重新 pip install -e .：
 
 修改了 pyproject.toml 中的依赖项（新增/删除第三方包）
 修改了入口点（[project.scripts]）配置
+
+
+pip install -e ".[dev]" 拆开理解：
+
+部分	含义
+pip install	安装 Python 包
+-e	editable 模式，不复制代码，创建链接指向源码目录，改代码即时生效
+.	当前目录的项目（读取 pyproject.toml）
+[dev]	额外安装 optional-dependencies 中的 dev 组（pytest 等）
+具体做了这几件事：
+
+注册包到 sys.path — Python 能 import core 找到 src/core/
+安装主依赖 — pyproject.toml 中 dependencies 列的包（anthropic、openai、httpx 等）
+安装 dev 依赖 — pytest、pytest-asyncio
+创建 CLI 入口点 — 在系统 PATH 中生成 cc-mini 可执行脚本，指向 core.main:main
+如果不加 [dev]，就只装主依赖，不装 pytest。
+
+生成的 shell 脚本内容：
+cat /home/hkx/miniforge3/envs/py311/bin/cc-mini
+
+```bash
+#!/home/hkx/miniforge3/envs/py311/bin/python3.11
+import sys 
+from core.main import main                                                                                                                                                                                                                    
+if __name__ == '__main__':
+    if sys.argv[0].endswith('.exe'):
+        sys.argv[0] = sys.argv[0][:-4]
+    sys.exit(main())
+
+```
+
+这是 pip install -e . 自动生成的入口点脚本——一个极简的 Python 文件：
+
+用 shebang 指定解释器（#!/home/hkx/miniforge3/envs/py311/bin/python3.11）
+from core.main import main — 导入你项目的 main() 函数
+sys.exit(main()) — 执行它
+所以终端输入 cc-mini 时，实际就是运行这个脚本，最终调用 src/core/main.py 中的 main() 函数。它只是一个"跳板"，真正的代码还在你的源码目录里。
+
+为何用module的方式就能正确运行，而之前的program方式就不行？
+核心区别在于 Python 是否知道文件属于哪个包：
+
+"program": "src/core/main.py" — 等价于 python src/core/main.py
+
+Python 把 main.py 当作一个独立脚本，__name__ 是 "__main__"，__package__ 是 None。它不知道 main.py 属于 core 包，所以 from .config import ... 中的 . 无法解析。
+
+"module": "core.main" — 等价于 python -m core.main
+
+Python 先在 sys.path 中找到 core 包（因为 pip install -e . 注册过），然后加载 core.main 模块。此时 __package__ 是 "core"，Python 知道 .config 就是 core.config，相对导入正常工作。
+
+简单类比：
+
+program 模式：你直接翻开书的第 50 页来读，不知道这本书叫什么
+module 模式：你从书的目录出发，找到第 3 章第 2 节来读，知道整本书的结构
 
 ### Set API Key
 

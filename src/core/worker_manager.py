@@ -195,7 +195,7 @@ class WorkerManager:
             "description": task.description,
         }
 
-    def drain_notifications(self) -> list[str]:
+    def get_all_notifications(self) -> list[str]:
         """清空并返回所有待处理的工作者完成通知。
 
         非阻塞地从通知队列中取出所有可用通知, 在main.py._drain_worker_notifications()函数中消费。
@@ -292,7 +292,7 @@ class WorkerManager:
         )
         llm_task.thread.start()
 
-    def _run_task(self, task: LLMWorkerTask, prompt: str) -> None:
+    def _run_task(self, llm_task: LLMWorkerTask, prompt: str) -> None:
         """在后台线程中实际执行工作者任务。
 
         遍历引擎的事件流，收集文本输出和使用量统计，
@@ -326,7 +326,7 @@ class WorkerManager:
 
             所以真正的"执行"发生在 Engine.submit() 内部（定义在 engine.py），那里是 LLM 调用 + 工具执行的 agentic 循环。_run_task 只是在后台线程中驱动这个循环并汇总结果
             """
-            for event in task.llm_engine.submit_user_query(prompt):
+            for event in llm_task.llm_engine.submit_user_query(prompt):
                 event_kind = event[0]
                 if event_kind == "text":
                     parts.append(event[1])
@@ -344,28 +344,28 @@ class WorkerManager:
                 elif event_kind == "error":
                     parts.append(event[1])
             status = "completed"
-            summary = f'Agent "{task.description}" completed'
+            summary = f'Agent "{llm_task.description}" completed'
         except AbortedError:
             # 被主动停止
             status = "killed"
-            summary = f'Agent "{task.description}" was stopped'
+            summary = f'Agent "{llm_task.description}" was stopped'
         except Exception as exc:
             # 异常失败
             status = "failed"
-            summary = f'Agent "{task.description}" failed: {exc}'
+            summary = f'Agent "{llm_task.description}" failed: {exc}'
             parts.append(str(exc))
 
         # 更新任务最终状态
-        task.status = status
-        task.summary = summary
-        task.result = "".join(parts).strip() # 如果是text, 直接显示出来
-        task.usage = WorkerUsage(
+        llm_task.status = status
+        llm_task.summary = summary
+        llm_task.result = "".join(parts).strip() # 如果是text, 直接显示出来
+        llm_task.usage = WorkerUsage(
             total_tokens=total_tokens,
             tool_uses=tool_uses,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
         # 后台worker将完成通知放入队列供协调者消费
-        self._notifications_queue.put(self._render_notification(task))
+        self._notifications_queue.put(self._render_notification(llm_task))
 
     def _render_notification(self, task: LLMWorkerTask) -> str:
         """将任务完成信息渲染为 XML 格式的通知字符串。

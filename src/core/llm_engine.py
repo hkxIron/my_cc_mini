@@ -355,7 +355,7 @@ class LLMEngine:
             provider=self._provider,
         )
 
-    def _persist(self, message: dict) -> None:
+    def _save_session(self, message: dict) -> None:
         """Append message to session store if available."""
         if self._session_store is not None:
             try:
@@ -454,24 +454,24 @@ class LLMEngine:
 
         while True:
             # 1.调用 LLM
-            final = call_llm() 
-            tool_uses = extract_tool_calls(final)
+            llm_resp = call_llm(self._messages, self._system_prompt, self._tool_dict, self._model) 
+            tool_uses = extract_tool_calls(llm_resp)
 
             # 2.没有工具调用，就结束回合，等待下一次 submit() 触发新回合
             if not tool_uses:
                 break  # 没有工具调用，结束循环
-            else:
-                # 3. 执行所有工具
-                for tool_use in tool_uses:
-                    result = self._execute_tool(tool_use)
-                    tool_results.append(result)
 
-                # 4. 将工具结果添加回对话
-                self._messages.append({
-                    "role": "tool_result",
-                    "content": tool_results
-                })
-                # 继续循环，让 LLM 处理工具结果
+            # 3. 执行所有工具
+            for tool_use in tool_uses:
+                result = self._execute_tool(tool_use)
+                tool_results.append(result)
+
+            # 4. 将工具结果添加回对话
+            self._messages.append({
+                "role": "tool_result",
+                "content": tool_results
+            })
+            # 继续循环，让 LLM 处理工具结果
 
             示例;
             用户: "读取 test.txt 文件"
@@ -487,7 +487,7 @@ class LLMEngine:
             "content": _normalize_message_content(user_input),
         })
         # store the user message
-        self._persist(self._messages[-1])
+        self._save_session(self._messages[-1])
 
         try:
             while True:
@@ -587,7 +587,7 @@ class LLMEngine:
                     "role": "assistant",
                     "content": _normalize_message_content(final_full_msg.content),
                 })
-                self._persist(self._messages[-1])
+                self._save_session(self._messages[-1])
 
                 # 若无工具调用，回合结束
                 if not tool_uses:
@@ -614,7 +614,7 @@ class LLMEngine:
                     "role": "user",
                     "content": _normalize_message_content(tool_results),
                 })
-                self._persist(self._messages[-1])
+                self._save_session(self._messages[-1])
             # end-while of conversation turn
         except AbortedError:
             # 中止时回滚消息到回合开始前的状态
@@ -667,7 +667,7 @@ class LLMEngine:
                 except Exception:
                     old_lines = None
 
-            # NOTE: 执行真正的工具调用
+            # NOTE: MAIN 执行真正的工具调用
             result: ToolResult = tool.execute(**tool_input)
 
             # Track line changes for Edit/Write

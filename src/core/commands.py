@@ -660,6 +660,7 @@ _HANDLERS: dict[str, object] = {name: handler for name, _, handler in _COMMAND_T
 
 def handle_command(name: str, args: str, ctx: CommandContext) -> bool:
     """分发斜杠命令。返回 True 表示命令已处理，False 表示未识别。
+    如：/memory, /model, /session, /compact, /help 等
 
     如果命令名不匹配内置命令，则尝试从技能注册表中查找并执行。
 
