@@ -60,7 +60,7 @@ class LLMWorkerTask:
     """
     task_id: str
     description: str
-    engine: LLMEngine # 大模型引擎实例，负责执行任务
+    llm_engine: LLMEngine # 大模型引擎实例，负责执行任务
     status: str = "idle"
     summary: str = ""
     result: str = ""
@@ -122,7 +122,7 @@ class WorkerManager:
         llm_task = LLMWorkerTask(
             task_id=f"agent-{uuid.uuid4().hex[:8]}",
             description=description.strip() or "Worker task",
-            engine=self._build_worker_engine_fn(),
+            llm_engine=self._build_worker_engine_fn(),
         )
         with self._task_lock:
             self._llm_tasks[llm_task.task_id] = llm_task
@@ -186,7 +186,7 @@ class WorkerManager:
                 "description": task.description,
             }
         try:
-            task.engine.abort()  # 触发引擎中断
+            task.llm_engine.abort()  # 触发引擎中断
         except Exception:
             pass
         return {
@@ -314,7 +314,7 @@ class WorkerManager:
         tool_uses = 0
         try:
             """
-            for event in task.engine.submit(prompt):
+            for event in task.llm_engine.submit(prompt):
                 ...
             这里调用了Engine.submit() 方法。它启动了一个完整的 agent 循环（调用 LLM → 执行工具 → 回传结果 → 继续循环），以流式事件生成器的形式返回结果。
 
@@ -326,7 +326,7 @@ class WorkerManager:
 
             所以真正的"执行"发生在 Engine.submit() 内部（定义在 engine.py），那里是 LLM 调用 + 工具执行的 agentic 循环。_run_task 只是在后台线程中驱动这个循环并汇总结果
             """
-            for event in task.engine.submit_user_query(prompt):
+            for event in task.llm_engine.submit_user_query(prompt):
                 event_kind = event[0]
                 if event_kind == "text":
                     parts.append(event[1])

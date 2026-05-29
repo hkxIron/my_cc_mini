@@ -1,6 +1,6 @@
 import time
 
-from core.engine import AbortedError
+from core.llm_engine import AbortedError
 from core.worker_manager import WorkerManager
 
 

@@ -1195,7 +1195,7 @@ def main() -> None:
                 continue
 
             cmd_ctx = CommandContext(
-                engine=llm_engine,
+                llm_engine=llm_engine,
                 session_store=session_store,
                 compact_service=compact_service,
                 console=console,

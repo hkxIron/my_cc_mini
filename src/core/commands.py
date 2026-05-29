@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .compact import CompactService
     from .config import AppConfig
     from .cost_tracker import CostTracker
-    from .engine import LLMEngine
+    from .llm_engine import LLMEngine
     from .permissions import PermissionChecker
     from .session import SessionStore
 
@@ -56,7 +56,7 @@ class CommandContext:
         >>> ctx = CommandContext(engine=engine, session_store=store,
         ...     compact_service=compact, console=Console(), app_config=cfg)
     """
-    engine: LLMEngine
+    llm_engine: LLMEngine
     session_store: SessionStore | None
     compact_service: CompactService
     console: Console
@@ -143,7 +143,7 @@ def _cmd_compact(ctx: CommandContext, args: str) -> None:
     """
     from .compact import estimate_tokens
 
-    messages = ctx.engine.get_messages()
+    messages = ctx.llm_engine.get_messages()
     if len(messages) < 4:
         ctx.console.print("[dim]Too few messages to compact.[/dim]")
         return
@@ -152,10 +152,10 @@ def _cmd_compact(ctx: CommandContext, args: str) -> None:
     ctx.console.print(f"[dim]Compacting {len(messages)} messages (~{pre_tokens:,} tokens)…[/dim]")
 
     new_msgs, summary = ctx.compact_service.compact(
-        messages, ctx.engine.get_system_prompt(), custom_instructions=args,
+        messages, ctx.llm_engine.get_system_prompt(), custom_instructions=args,
     )
     # 更新message列表
-    ctx.engine.set_messages(new_msgs)
+    ctx.llm_engine.set_messages(new_msgs)
 
     # 如果有会话存储，将压缩后的状态持久化
     if ctx.session_store is not None:
@@ -324,9 +324,9 @@ def _cmd_resume(ctx: CommandContext, args: str) -> None:
         mode=current_session_mode(),
     ) if ctx.session_store else None
 
-    ctx.engine.set_messages(messages)
+    ctx.llm_engine.set_messages(messages)
     if resumed_store is not None:
-        ctx.engine.set_session_store(resumed_store)
+        ctx.llm_engine.set_session_store(resumed_store)
         ctx.session_store = resumed_store  # type: ignore[assignment]
 
     ctx.console.print(
@@ -352,10 +352,10 @@ def _cmd_clear(ctx: CommandContext, args: str) -> None:
     Example:
         >>> _cmd_clear(ctx, "")
     """
-    ctx.engine.set_messages([])
+    ctx.llm_engine.set_messages([])
     if callable(ctx.new_session_store):
         new_store = ctx.new_session_store()
-        ctx.engine.set_session_store(new_store)
+        ctx.llm_engine.set_session_store(new_store)
         ctx.session_store = new_store  # type: ignore[assignment]
     ctx.console.print("[green]✓[/green] Conversation cleared. New session started.")
 
@@ -502,8 +502,8 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
     provider = ctx.app_config.provider
 
     if args:
-        ctx.engine.set_model(args.strip())
-        actual = ctx.engine.get_model()
+        ctx.llm_engine.set_model(args.strip())
+        actual = ctx.llm_engine.get_model()
         ctx.console.print(
             f"[green]✓[/green] Set model to [bold]{actual}[/bold]  "
             f"(max_tokens={default_max_tokens_for_model(actual, provider=provider)})")
@@ -511,7 +511,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
 
     # 非 Anthropic 提供商只显示当前模型信息
     if provider != "anthropic":
-        current = ctx.engine.get_model()
+        current = ctx.llm_engine.get_model()
         ctx.console.print(
             f"[dim]Current model: {current}[/dim]\n"
             f"[dim]Use /model <name> to switch models for the {provider} provider.[/dim]"
@@ -524,7 +524,7 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
     from prompt_toolkit.layout.containers import Window
     from prompt_toolkit.layout.controls import FormattedTextControl
 
-    current = ctx.engine.get_model()
+    current = ctx.llm_engine.get_model()
 
     # 模型营销名称映射表
     _NAMES = {
@@ -626,8 +626,8 @@ def _cmd_model(ctx: CommandContext, args: str) -> None:
         ctx.console.print(f"[dim]Kept model as {current}[/dim]")
         return
 
-    ctx.engine.set_model(result[0])
-    actual = ctx.engine.get_model()
+    ctx.llm_engine.set_model(result[0])
+    actual = ctx.llm_engine.get_model()
     eff = effort_levels[effort_idx[0]]
     ctx.console.print(
         f"[green]✓[/green] Set model to [bold]{actual}[/bold]  "
@@ -722,17 +722,17 @@ def _execute_skill(skill, args: str, ctx: CommandContext) -> bool:
 
     if skill.context == "fork":
         # 隔离执行：保存当前消息，清空后执行，最后恢复
-        saved = list(ctx.engine.get_messages())
-        ctx.engine.set_messages([])
+        saved = list(ctx.llm_engine.get_messages())
+        ctx.llm_engine.set_messages([])
         try:
             permissions = ctx.permissions
-            run_query(ctx.engine, prompt, print_mode=False, permissions=permissions)
+            run_query(ctx.llm_engine, prompt, print_mode=False, permissions=permissions)
         finally:
             # 恢复原始消息（隔离执行的结果不保留）
-            ctx.engine.set_messages(saved)
+            ctx.llm_engine.set_messages(saved)
     else:
         # 内联执行：将提示词注入正在进行的对话
         permissions = ctx.permissions
-        run_query(ctx.engine, prompt, print_mode=False, permissions=permissions)
+        run_query(ctx.llm_engine, prompt, print_mode=False, permissions=permissions)
 
     return True

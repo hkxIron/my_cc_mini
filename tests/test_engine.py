@@ -1,5 +1,5 @@
 from unittest.mock import MagicMock, patch
-from core.engine import LLMEngine
+from core.llm_engine import LLMEngine
 from core.config import default_max_tokens_for_model
 from core.tools.base import Tool, ToolResult
 from core.permissions import PermissionChecker

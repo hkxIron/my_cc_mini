@@ -1,5 +1,5 @@
 from unittest.mock import MagicMock, patch, PropertyMock
-from core.engine import LLMEngine, AbortedError
+from core.llm_engine import LLMEngine, AbortedError
 from core.tools.base import Tool, ToolResult
 from core.permissions import PermissionChecker
 
